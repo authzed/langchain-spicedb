@@ -12,8 +12,10 @@ import os
 
 from authzed.api.v1 import (
     Client,
+    DeleteRelationshipsRequest,
     ObjectReference,
     Relationship,
+    RelationshipFilter,
     RelationshipUpdate,
     SubjectReference,
     WriteRelationshipsRequest,
@@ -48,11 +50,21 @@ RELATIONSHIPS = [
 ]
 
 
-async def setup_spicedb(endpoint: str, token: str, use_tls: bool = False):
-    """Write schema and seed relationships so the example is self-contained."""
+async def setup_spicedb(endpoint: str, token: str, use_tls: bool = False) -> str:
+    """
+    Write schema and seed relationships so the example is self-contained.
+
+    Returns the write's ZedToken. Checks that pass it see these relationships;
+    without it, SpiceDB may answer from data a few seconds old.
+    """
     creds = bearer_token_credentials(token) if use_tls else insecure_bearer_token_credentials(token)
     client = Client(endpoint, creds)
     await client.WriteSchema(WriteSchemaRequest(schema=SCHEMA))
+
+    # Clear all existing article relationships so this example starts from a known state
+    await client.DeleteRelationships(
+        DeleteRelationshipsRequest(relationship_filter=RelationshipFilter(resource_type="article"))
+    )
 
     updates = []
     for res_type, res_id, relation, sub_type, sub_id in RELATIONSHIPS:
@@ -68,24 +80,25 @@ async def setup_spicedb(endpoint: str, token: str, use_tls: bool = False):
                 ),
             )
         )
-    await client.WriteRelationships(WriteRelationshipsRequest(updates=updates))
+    response = await client.WriteRelationships(WriteRelationshipsRequest(updates=updates))
     print("✓ SpiceDB schema and relationships written")
     print()
+    return response.written_at.token
 
 
 # Mock retriever for demonstration
 sample_docs = [
     Document(
         page_content="Python is a high-level programming language.",
-        metadata={"article_id": "123", "topic": "python"},
+        metadata={"resource_id": "123", "topic": "python"},
     ),
     Document(
         page_content="JavaScript is used for web development.",
-        metadata={"article_id": "456", "topic": "javascript"},
+        metadata={"resource_id": "456", "topic": "javascript"},
     ),
     Document(
         page_content="SpiceDB is an authorization database.",
-        metadata={"article_id": "101", "topic": "authorization"},
+        metadata={"resource_id": "101", "topic": "authorization"},
     ),
 ]
 
@@ -96,6 +109,21 @@ def retrieve_node(state: RAGAuthState) -> dict:
     return {"retrieved_documents": sample_docs}
 
 
+def chat_model():
+    """
+    The chat model LLM_MODEL names, such as "anthropic:claude-sonnet-5-5" or
+    "openai:<model>", or None if it isn't set. Needs the `langchain` package, the
+    provider's integration (langchain-anthropic, langchain-openai, ...) and its API key.
+    """
+    model = os.getenv("LLM_MODEL")
+    if not model:
+        return None
+    from langchain.chat_models import init_chat_model
+
+    # Provider defaults for everything else: some models reject a non-default temperature
+    return init_chat_model(model)
+
+
 async def generate_node(state: RAGAuthState) -> dict:
     """Generate answer from authorized documents"""
     docs = state["authorized_documents"]
@@ -103,23 +131,20 @@ async def generate_node(state: RAGAuthState) -> dict:
 
     context = "\n\n".join(doc.page_content for doc in docs)
 
-    openai_key = os.getenv("OPENAI_API_KEY")
-    if openai_key:
-        from langchain_openai import ChatOpenAI
-
+    llm = chat_model()
+    if llm:
         prompt = ChatPromptTemplate.from_messages(
             [
                 ("system", "Answer the question using only the provided context. Be concise."),
                 ("human", "Question: {question}\n\nContext:\n{context}"),
             ]
         )
-        llm = ChatOpenAI(model="gpt-4o-mini", temperature=0)
         messages = prompt.format_messages(question=state["question"], context=context)
         response = await llm.ainvoke(messages)
         answer = response.content
     else:
         answer = (
-            f"[No OpenAI key — showing authorized context directly]\n\n"
+            f"[LLM_MODEL not set: showing the authorized context instead]\n\n"
             f"Question: {state['question']}\n\n"
             f"Authorized documents ({len(docs)}):\n{context}"
         )
@@ -139,7 +164,7 @@ async def main():
     use_tls = os.getenv("SPICEDB_TLS", "false").lower() == "true"
     subject_id = os.getenv("SUBJECT_ID", "alice")
 
-    await setup_spicedb(spicedb_endpoint, spicedb_token, use_tls)
+    zedtoken = await setup_spicedb(spicedb_endpoint, spicedb_token, use_tls)
 
     # =========================================================================
     # BUILD THE GRAPH
@@ -155,7 +180,6 @@ async def main():
             spicedb_endpoint=spicedb_endpoint,
             spicedb_token=spicedb_token,
             resource_type="article",
-            resource_id_key="article_id",
         ),
     )
     graph.add_node("generate", generate_node)
@@ -227,8 +251,11 @@ async def main():
     result = await app.ainvoke(
         {
             "question": "What is Python?",
-            "subject_id": subject_id,
-        }
+            # The ZedToken makes the checks see the relationships written above
+            "zedtoken": zedtoken,
+        },
+        # The user goes in the run's context, which graph nodes can't change
+        context={"subject_id": subject_id},
     )
 
     print()
@@ -269,6 +296,7 @@ if __name__ == "__main__":
     print("Prerequisites:")
     print("1. SpiceDB running on localhost:50051 (or set SPICEDB_ENDPOINT)")
     print("2. Set SPICEDB_TOKEN environment variable")
+    print("3. Optional: LLM_MODEL (e.g. anthropic:claude-sonnet-5-5) plus that provider's key")
     print()
     print("Schema and test data are written automatically at startup.")
     print()

@@ -1,419 +1,231 @@
-# LangGraph Integration Guide
+# LangGraph guide
 
-This guide covers advanced patterns for integrating SpiceDB authorization into LangGraph workflows.
+There are two ways to put authorization in a graph: add a node that filters what an earlier node retrieved, or replace your retrieve node with one that only fetches what the user may see.
 
-## Table of Contents
+The examples build on the vector store and the `written` response from the [README's quick start](../README.md#quick-start-two-users-one-vector-store), and `llm` stands for any LangChain chat model. Each run passes the user as `context={"subject_id": ...}` and the write's ZedToken in state as `zedtoken`, so the checks see the relationships the quick start just wrote.
 
-- [Basic Usage](#basic-usage)
-- [Integration Options](#integration-options)
-- [Custom State](#custom-state)
-- [Reusable Authorization Nodes](#reusable-authorization-nodes)
-- [Visualization & Debugging](#visualization--debugging)
+## Post-filter: retrieve, then authorize
 
-## Basic Usage
-
-Add an authorization node to your LangGraph state machine:
+`create_check_permissions_node` reads `retrieved_documents` and `zedtoken` from state and the user from the run's context. It checks every document in one bulk call and writes back `authorized_documents` and a metrics dict, `auth_results`:
 
 ```python
-from langgraph.graph import StateGraph, END
-from langchain_spicedb import create_check_permissions_node, RAGAuthState
-from langchain_openai import ChatOpenAI
-from langchain_core.prompts import ChatPromptTemplate
+from langgraph.graph import END, StateGraph
 
-# Use the provided RAGAuthState TypedDict
-graph = StateGraph(RAGAuthState)
+from langchain_spicedb import RAGAuthState, create_check_permissions_node
 
 
-# Define your nodes
-def retrieve_node(state):
-    """Retrieve documents from vector store"""
-    docs = retriever.invoke(state["question"])
-    return {"retrieved_documents": docs}
+def retrieve(state: RAGAuthState) -> dict:
+    return {"retrieved_documents": vector_store.similarity_search(state["question"], k=10)}
 
 
-def generate_node(state):
-    """Generate answer from authorized documents"""
-    prompt = ChatPromptTemplate.from_messages(
-        [
-            ("system", "Answer based only on the provided context."),
-            ("human", "Question: {question}\n\nContext:\n{context}"),
-        ]
+def generate(state: RAGAuthState) -> dict:
+    context = "\n\n".join(doc.page_content for doc in state["authorized_documents"])
+    reply = llm.invoke(
+        f"Answer using only this context:\n\n{context}\n\nQuestion: {state['question']}"
     )
-
-    context = "\n\n".join([doc.page_content for doc in state["authorized_documents"]])
-    llm = ChatOpenAI(model="gpt-4o-mini")
-    messages = prompt.format_messages(question=state["question"], context=context)
-    answer = llm.invoke(messages)
-
-    return {"answer": answer.content}
+    return {"answer": reply.content}
 
 
-# Add nodes
-graph.add_node("retrieve", retrieve_node)
+graph = StateGraph(RAGAuthState)
+graph.add_node("retrieve", retrieve)
 graph.add_node(
     "authorize",
     create_check_permissions_node(
         spicedb_endpoint="localhost:50051",
-        spicedb_token="sometoken",
+        spicedb_token="somerandomkeyhere",
         resource_type="article",
         resource_id_key="article_id",
     ),
 )
-graph.add_node("generate", generate_node)
-
-# Wire it up
+graph.add_node("generate", generate)
 graph.set_entry_point("retrieve")
 graph.add_edge("retrieve", "authorize")
 graph.add_edge("authorize", "generate")
 graph.add_edge("generate", END)
-
-# Compile and run
 app = graph.compile()
+
 result = await app.ainvoke(
-    {
-        "question": "What is SpiceDB?",
-        "subject_id": "alice",
-    }
+    {"question": "What are we working on?", "zedtoken": written.written_at.token},
+    context={"subject_id": "bob"},
 )
-
-print(result["answer"])
 ```
 
-## Integration Options
+The nodes are async, so run the graph with `ainvoke` or `astream`; `app.invoke()` raises `No synchronous function provided`.
 
-The library provides three approaches for LangGraph integration, each suited for different use cases:
+## Pre-filter: fetch only what's allowed
 
-### Option 1: Basic Usage (Recommended for Getting Started)
-
-Use the provided `RAGAuthState` and `create_check_permissions_node()` function. This is the **simplest approach** for basic RAG pipelines.
+`create_lookup_resources_node` asks SpiceDB for every document the user can see, then runs a filtered search. It does the retrieval itself, so it replaces your retrieve node:
 
 ```python
-from langchain_spicedb import create_check_permissions_node, RAGAuthState
+from langchain_spicedb import create_lookup_resources_node
 
-graph = StateGraph(RAGAuthState)
-graph.add_node("authorize", create_check_permissions_node(...))
+prefilter = StateGraph(RAGAuthState)
+prefilter.add_node(
+    "retrieve_authorized",
+    create_lookup_resources_node(
+        vector_store=vector_store,
+        # InMemoryVectorStore filters with a function; Pinecone and Chroma take
+        # {"filter": {"article_id": {"$in": ids}}}
+        filter_factory=lambda ids: {"filter": lambda doc: doc.metadata["article_id"] in ids},
+        resource_id_key="article_id",
+        spicedb_endpoint="localhost:50051",
+        spicedb_token="somerandomkeyhere",
+        resource_type="article",
+        k=4,
+    ),
+)
+prefilter.add_node("generate", generate)
+prefilter.set_entry_point("retrieve_authorized")
+prefilter.add_edge("retrieve_authorized", "generate")
+prefilter.add_edge("generate", END)
+prefilter_app = prefilter.compile()
+
+result = await prefilter_app.ainvoke(
+    {"question": "What are we working on?", "zedtoken": written.written_at.token},
+    context={"subject_id": "bob"},
+)
 ```
 
-**When to use:** Simple RAG workflows with standard state fields.
+It reads `question` and `zedtoken` from state. It writes `authorized_documents`, and `auth_results` with just `looked_up_at`, the revision SpiceDB used; nothing was filtered after the fact, so there are no other metrics.
 
-**State fields provided:**
-- `question`: str - User's question
-- `subject_id`: str - User ID for authorization
-- `retrieved_documents`: List[Document] - Docs from retrieval
-- `authorized_documents`: List[Document] - Authorized docs
-- `answer`: str - Generated answer
-- `auth_results`: dict - Authorization metrics
+## Bring your own state
 
-### Option 2: Extend RAGAuthState
-
-Add custom fields to track additional state like conversation history, user preferences, or metadata.
+`RAGAuthState` is a `TypedDict` with the keys the nodes use: `question`, `zedtoken`, `retrieved_documents`, `authorized_documents`, `auth_results`, `context` and `answer`. Extend it when your graph needs more:
 
 ```python
-from langchain_spicedb import RAGAuthState
-
-
-class ConversationalRAGState(RAGAuthState):
-    """Extend with your own fields"""
-
-    conversation_history: list  # Track previous Q&A
-    user_preferences: dict  # User settings
-    session_id: str  # Session tracking
-
-
-graph = StateGraph(ConversationalRAGState)
-# ... add nodes and edges
+class SupportState(RAGAuthState):
+    conversation: list
+    customer_tier: str
 ```
 
-**When to use:**
-- Multi-turn conversations that need history
-- Personalized responses based on user preferences
-- Complex workflows requiring additional context
+The user isn't a state key. It goes in the run's context, which nodes can read but not change.
 
-**Example use case:** A chatbot that remembers previous questions and tailors responses based on user role (engineer vs. manager).
+## Different key names? Use `AuthorizationNode`
 
-### Option 3: Class-Based Authorization Node
-
-Create reusable authorization node instances that can be shared across multiple graphs or configured with custom state key mappings.
+`AuthorizationNode` is the same post-filter as `create_check_permissions_node`, with its state keys mapped onto yours:
 
 ```python
+from typing import TypedDict
+
 from langchain_spicedb import AuthorizationNode
 
-# Define once, reuse everywhere
-article_auth = AuthorizationNode(
+
+class SearchState(TypedDict, total=False):
+    question: str
+    zedtoken: str
+    candidates: list
+    context_docs: list
+    auth_results: dict
+
+
+authorize = AuthorizationNode(
     spicedb_endpoint="localhost:50051",
-    spicedb_token="sometoken",
+    spicedb_token="somerandomkeyhere",
     resource_type="article",
     resource_id_key="article_id",
+    state_keys={
+        "documents": "candidates",
+        "authorized_documents": "context_docs",
+    },
 )
 
-video_auth = AuthorizationNode(
-    resource_type="video",
-    resource_id_key="video_id",
-    ...
+search = StateGraph(SearchState)
+search.add_node(
+    "find", lambda state: {"candidates": vector_store.similarity_search(state["question"])}
 )
+search.add_node("authorize", authorize)
+search.set_entry_point("find")
+search.add_edge("find", "authorize")
+search.add_edge("authorize", END)
 
-# Use in multiple graphs
-blog_graph.add_node("auth", article_auth)
-media_graph.add_node("auth", video_auth)
-learning_graph.add_node("auth_articles", article_auth)  # Reuse!
+result = await search.compile().ainvoke(
+    {"question": "What are we working on?", "zedtoken": written.written_at.token},
+    context={"subject_id": "bob"},
+)
 ```
 
-**When to use:**
-- Multiple graphs need the same authorization logic
-- Your state uses different key names than the defaults
-- Building testable code (easy to swap prod/test instances)
-- Team collaboration (security team provides authZ nodes)
+You can remap `documents`, `zedtoken`, `authorized_documents` and `auth_results`. One instance can go into as many graphs as you like, sharing its connection to SpiceDB.
 
-**Example use case:** A multi-resource platform (articles, videos, code snippets) where each resource type has its own auth node that's reused across different workflows.
+Declare `zedtoken` in your state even if you don't remap it. LangGraph drops input keys a state doesn't declare, so the token would never reach the node, and the check could miss a permission you just granted or keep one you just revoked.
 
-## Custom State
+## Different checks for different requests
 
-For production applications, you'll often use a mix of Option 2 and 3: A custom state for your workflow + reusable authZ nodes for flexibility.
+A node's resource type, permission and subject type are fixed when you build it. Nothing in state can change them, so nothing that writes state can weaken the check (an `auth_config` dict in state raises `ValueError`).
+
+When one app serves several kinds of request, build a node per check:
 
 ```python
-from langchain_spicedb import RAGAuthState, AuthorizationNode
-
-class CustomerSupportState(RAGAuthState):
-    """Custom state for customer support workflow"""
-    conversation_history: list
-    customer_tier: str
-    sentiment_score: float
-
-# Reusable authorization nodes
-docs_auth = AuthorizationNode(resource_type="support_doc", ...)
-kb_auth = AuthorizationNode(resource_type="knowledge_base", ...)
-
-# Build graph
-graph = StateGraph(CustomerSupportState)
-graph.add_node("auth_docs", docs_auth)
-graph.add_node("auth_kb", kb_auth)
-# ... add other nodes
+view_check = create_check_permissions_node(
+    spicedb_endpoint="localhost:50051",
+    spicedb_token="somerandomkeyhere",
+    resource_type="article",
+    resource_id_key="article_id",
+    permission="view",
+)
+edit_check = create_check_permissions_node(
+    spicedb_endpoint="localhost:50051",
+    spicedb_token="somerandomkeyhere",
+    resource_type="article",
+    resource_id_key="article_id",
+    permission="edit",  # needs an edit permission in your schema; the quick start's has only view
+)
 ```
 
-## Reusable Authorization Nodes
+Then compile one graph with each, the way the post-filter graph above is built, and have your request handler pick the graph, for example by endpoint. The request itself never chooses the check.
 
-### Pattern: Authorization Node Factory
+## Where the user comes from
 
-Create a factory function to generate configured authorization nodes:
+The nodes take the user from the user LangGraph Server authenticated, then the run's `context`, then `config["configurable"]`, but never from graph state, which any node or API caller can write. The [README](../README.md#the-user-comes-from-your-server-never-the-prompt) explains the order, and a `subject_id` left in state raises a `ValueError` that says where to put it.
 
-```python
-from langchain_spicedb import AuthorizationNode
+On LangGraph Server, `context` and `configurable` arrive with the API request, so they're no safer than state. Add a custom auth handler that returns your SpiceDB user ID as its `identity`; the nodes then use it and ignore everything else.
 
+The ZedToken can stay in state. A node that writes relationships partway through a run can leave its token there for the nodes after it. If the run's context has a different token, the nodes read `fully_consistent`, because either could be the newer one.
 
-def create_article_auth(spicedb_config: dict) -> AuthorizationNode:
-    """Factory for article authorization nodes"""
-    return AuthorizationNode(
-        spicedb_endpoint=spicedb_config["endpoint"],
-        spicedb_token=spicedb_config["token"],
-        resource_type="article",
-        resource_id_key="article_id",
-        permission="view",
-    )
+## When nothing is authorized, say so
 
-
-# Use in multiple graphs
-config = {"endpoint": "localhost:50051", "token": "sometoken"}
-blog_auth = create_article_auth(config)
-news_auth = create_article_auth(config)
-```
-
-### Pattern: Multi-Resource Authorization
-
-Handle different resource types in a single graph:
+If the filter removes everything, `generate` gets empty context, and some models answer from what they already know. Route around it:
 
 ```python
-from langchain_spicedb import AuthorizationNode
+def route(state: RAGAuthState) -> str:
+    return "generate" if state["authorized_documents"] else "no_access"
 
-# Create auth nodes for different resources
-article_auth = AuthorizationNode(resource_type="article", ...)
-video_auth = AuthorizationNode(resource_type="video", ...)
-dataset_auth = AuthorizationNode(resource_type="dataset", ...)
 
-# Conditional routing based on resource type
-def route_by_resource_type(state):
-    resource_type = state["resource_type"]
-    if resource_type == "article":
-        return "auth_article"
-    elif resource_type == "video":
-        return "auth_video"
-    else:
-        return "auth_dataset"
+def no_access(state: RAGAuthState) -> dict:
+    return {"answer": "I couldn't find anything you have access to about that."}
 
-graph.add_conditional_edges("retrieve", route_by_resource_type)
-graph.add_node("auth_article", article_auth)
-graph.add_node("auth_video", video_auth)
-graph.add_node("auth_dataset", dataset_auth)
-```
-
-## Visualization & Debugging
-
-When teaching or debugging, you can prove the authorization node exists in the graph:
-
-```python
-from langgraph.graph import StateGraph, END
-from langchain_spicedb import create_check_permissions_node, RAGAuthState
 
 graph = StateGraph(RAGAuthState)
-
-# Add nodes
-graph.add_node("retrieve", retrieve_node)
-graph.add_node("authorize", create_check_permissions_node(...))
-graph.add_node("generate", generate_node)
-
-# Add edges
+graph.add_node("retrieve", retrieve)
+graph.add_node(
+    "authorize",
+    create_check_permissions_node(
+        spicedb_endpoint="localhost:50051",
+        spicedb_token="somerandomkeyhere",
+        resource_type="article",
+        resource_id_key="article_id",
+    ),
+)
+graph.add_node("generate", generate)
+graph.add_node("no_access", no_access)
 graph.set_entry_point("retrieve")
 graph.add_edge("retrieve", "authorize")
-graph.add_edge("authorize", "generate")
+graph.add_conditional_edges("authorize", route, ["generate", "no_access"])
 graph.add_edge("generate", END)
-
-# Compile
+graph.add_edge("no_access", END)
 app = graph.compile()
+
+result = await app.ainvoke(
+    {"question": "What are we working on?", "zedtoken": written.written_at.token},
+    context={"subject_id": "carol"},
+)
 ```
 
-### Method 1: Inspect Nodes
+## Log the metrics
+
+The post-filter nodes put the same fields as `AuthorizationResult` in `auth_results` ([field list](configuration.md#what-you-get-back)). Log them. A sudden drop in `authorization_rate` usually means a broken metadata key or a schema change, not a wave of users losing access, and `checked_at` tells you which permissions an answer was based on.
+
+To check that `authorize` really sits between retrieval and generation, print the graph and paste it into [mermaid.live](https://mermaid.live):
 
 ```python
-print("Nodes:", list(graph.nodes.keys()))
-# Output: ['retrieve', 'authorize', 'generate']
+print(app.get_graph().draw_mermaid())
 ```
-
-### Method 2: Inspect Edges
-
-```python
-print("Edges:", graph.edges)
-# Shows: retrieve → authorize → generate → END
-```
-
-### Method 3: Generate Mermaid Diagram
-
-```python
-mermaid = app.get_graph().draw_mermaid()
-print(mermaid)
-# Copy to https://mermaid.live to visualize
-```
-
-### Method 4: Trace Execution with Metrics
-
-```python
-result = await app.ainvoke({"question": "...", "subject_id": "alice"})
-
-# Access authorization metrics from state
-print(f"Retrieved: {result['auth_results']['total_retrieved']}")
-print(f"Authorized: {result['auth_results']['total_authorized']}")
-print(f"Authorization rate: {result['auth_results']['authorization_rate']:.1%}")
-print(f"Denied IDs: {result['auth_results']['denied_resource_ids']}")
-print(f"Latency: {result['auth_results']['check_latency_ms']:.2f}ms")
-```
-
-### Authorization Metrics in State
-
-The authorization node automatically adds metrics to the state under the `auth_results` key:
-
-```python
-{
-    "total_retrieved": 10,  # Documents retrieved
-    "total_authorized": 7,  # Documents authorized
-    "authorization_rate": 0.7,  # Percentage authorized
-    "denied_resource_ids": ["3", "5", "8"],  # Denied doc IDs
-    "check_latency_ms": 45.2,  # Permission check time
-}
-```
-
-### Complete Visualization Example
-
-See `examples/langgraph_postfilter_example.py` for a complete working example of a post-filter authorization graph with inspection and metrics.
-
-## Advanced Patterns
-
-### Pattern: Conditional Authorization
-
-Only authorize if certain conditions are met:
-
-```python
-def should_authorize(state):
-    """Decide if authorization is needed"""
-    if state.get("skip_auth"):
-        return "generate"
-    return "authorize"
-
-
-graph.add_conditional_edges("retrieve", should_authorize)
-graph.add_node("authorize", create_check_permissions_node(...))
-```
-
-### Pattern: Fallback on Denial
-
-Handle the case where no documents are authorized:
-
-```python
-def check_authorized_count(state):
-    """Route based on authorized document count"""
-    if len(state["authorized_documents"]) == 0:
-        return "fallback"
-    return "generate"
-
-
-graph.add_conditional_edges("authorize", check_authorized_count)
-graph.add_node("fallback", fallback_node)
-graph.add_node("generate", generate_node)
-```
-
-### Pattern: Multi-Stage Authorization
-
-Check permissions at multiple stages:
-
-```python
-# Stage 1: Coarse-grained check (fast)
-graph.add_node("pre_auth", create_check_permissions_node(permission="view"))
-
-# Stage 2: Fine-grained check (detailed)
-graph.add_node("fine_auth", create_check_permissions_node(permission="read_sensitive"))
-
-graph.add_edge("retrieve", "pre_auth")
-graph.add_edge("pre_auth", "fine_auth")
-graph.add_edge("fine_auth", "generate")
-```
-
-## Best Practices
-
-1. **Use RAGAuthState for Simple Workflows**: Start with the provided state and extend only when needed.
-
-2. **Reuse Authorization Nodes**: Create auth nodes once and reuse them across graphs to maintain consistency.
-
-3. **Monitor Authorization Metrics**: Always check `auth_results` in production to detect authorization issues.
-
-4. **Fail Closed by Default**: Keep `fail_open=False` in production to ensure security.
-
-5. **Test Authorization Logic**: Write unit tests that verify your authorization nodes work correctly.
-
-6. **Document State Requirements**: Clearly document what state fields your nodes expect and produce.
-
-## Troubleshooting
-
-### Issue: Authorization node doesn't filter documents
-
-**Solution**: Verify the state includes:
-- `retrieved_documents`: List of documents from retrieval
-- `subject_id`: User ID for authorization
-
-### Issue: State type errors
-
-**Solution**: Ensure your custom state extends `RAGAuthState`:
-```python
-class MyState(RAGAuthState):  # Must extend RAGAuthState
-    custom_field: str
-```
-
-### Issue: Authorization metrics not available
-
-**Solution**: Check that you're accessing `auth_results` from the final state:
-```python
-result = await app.ainvoke(...)
-metrics = result["auth_results"]  # Available after execution
-```
-
-## Next Steps
-
-- See [Configuration Guide](configuration.md) for all configuration options
-- See [Examples](../examples/README.md) for complete working examples
-- See [Performance Guide](performance.md) for optimization tips

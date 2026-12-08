@@ -9,8 +9,10 @@ from typing import Any
 
 from langchain_core.documents import Document
 from langchain_core.runnables import Runnable, RunnableConfig
+from pydantic import SecretStr
 
-from .core import AuthorizationResult, SpiceDBAuthorizer
+from ._config import move_subject_id_into_configurable, subject_id_from, zedtoken_from
+from .core import DEFAULT_MAX_ATTEMPTS, AuthorizationResult, ConsistencyMode, SpiceDBAuthorizer
 
 
 class SpiceDBAuthFilter(Runnable):
@@ -21,10 +23,10 @@ class SpiceDBAuthFilter(Runnable):
     allowing it to be used in chains with the pipe operator (|).
 
     Example:
-        >>> # ALL parameters are required for SpiceDB to make access decisions
+        >>> # Match these to your SpiceDB schema and your documents' metadata
         >>> auth = SpiceDBAuthFilter(
         ...     spicedb_endpoint="localhost:50051",
-        ...     spicedb_token="sometoken",
+        ...     spicedb_token="somerandomkeyhere",
         ...     subject_type="user",
         ...     resource_type="article",
         ...     resource_id_key="article_id",
@@ -39,12 +41,19 @@ class SpiceDBAuthFilter(Runnable):
         ...     "What is SpiceDB?",
         ...     config={"configurable": {"subject_id": "alice"}}
         ... )
+        >>>
+        >>> # Right after granting or revoking access, pass the write's ZedToken
+        >>> # so the check sees that change
+        >>> result = await chain.ainvoke(
+        ...     "What is SpiceDB?",
+        ...     config={"configurable": {"subject_id": "alice", "zedtoken": token}}
+        ... )
     """
 
     def __init__(
         self,
         spicedb_endpoint: str = "localhost:50051",
-        spicedb_token: str = "sometoken",
+        spicedb_token: str | SecretStr = "somerandomkeyhere",
         resource_type: str = "document",
         subject_type: str = "user",
         permission: str = "view",
@@ -52,6 +61,9 @@ class SpiceDBAuthFilter(Runnable):
         use_tls: bool = False,
         subject_id: str | None = None,
         return_metrics: bool = False,
+        consistency: ConsistencyMode = "minimize_latency",
+        timeout: float | None = None,
+        max_attempts: int = DEFAULT_MAX_ATTEMPTS,
     ):
         """
         Initialize SpiceDB authorization filter.
@@ -66,6 +78,11 @@ class SpiceDBAuthFilter(Runnable):
             use_tls: Whether to use TLS for SpiceDB connection
             subject_id: Default subject ID (can be overridden in config)
             return_metrics: If True, return AuthorizationResult instead of just docs
+            consistency: "minimize_latency" (default), "at_least_as_fresh" or
+                "fully_consistent"; see SpiceDBAuthorizer
+            timeout: Seconds each SpiceDB request may take; None (default) waits indefinitely
+            max_attempts: Tries per SpiceDB request when it fails in a way that usually passes on
+                its own, such as a SpiceDB restart; 1 turns retries off. See SpiceDBAuthorizer
         """
         super().__init__()
         self.authorizer = SpiceDBAuthorizer(
@@ -76,6 +93,9 @@ class SpiceDBAuthFilter(Runnable):
             permission=permission,
             resource_id_key=resource_id_key,
             use_tls=use_tls,
+            consistency=consistency,
+            timeout=timeout,
+            max_attempts=max_attempts,
         )
         self.default_subject_id = subject_id
         self.return_metrics = return_metrics
@@ -84,30 +104,76 @@ class SpiceDBAuthFilter(Runnable):
         self,
         input: list[Document] | dict[str, Any],
         config: RunnableConfig | None = None,
+        **kwargs: Any,
     ) -> list[Document] | AuthorizationResult:
-        """
-        Synchronous invocation (not recommended, use ainvoke instead).
-        """
-        import asyncio
-
-        return asyncio.run(self.ainvoke(input, config))
+        """Filter documents based on SpiceDB permissions, synchronously."""
+        return self._call_with_config(self._filter_sync, input, config)
 
     async def ainvoke(
         self,
         input: list[Document] | dict[str, Any],
         config: RunnableConfig | None = None,
+        **kwargs: Any,
     ) -> list[Document] | AuthorizationResult:
         """
         Filter documents based on SpiceDB permissions.
 
         Args:
             input: Either a list of documents or a dict with "documents" key
-            config: Runnable config that may contain subject_id in configurable
+            config: Runnable config that may contain subject_id and zedtoken in configurable
 
         Returns:
             Filtered documents or AuthorizationResult if return_metrics=True
         """
-        # Extract documents from input
+        return await self._acall_with_config(self._filter, input, config)
+
+    def with_config(
+        self,
+        config: RunnableConfig | None = None,
+        *,
+        subject_id: str | None = None,
+        **kwargs: Any,
+    ) -> Runnable:
+        """
+        Bind config to this filter, like any Runnable.
+
+        with_config(subject_id="alice") still works but is deprecated; use
+        with_config(configurable={"subject_id": "alice"}).
+        """
+        if isinstance(config, str):
+            # 0.2 took subject_id as the first argument
+            config, subject_id = None, config
+        if subject_id is not None:
+            kwargs = move_subject_id_into_configurable(config, subject_id, kwargs)
+        return super().with_config(config, **kwargs)
+
+    def _filter_sync(
+        self, input: list[Document] | dict[str, Any], config: RunnableConfig
+    ) -> list[Document] | AuthorizationResult:
+        documents, subject_id, zedtoken = self._parse(input, config)
+        result = self.authorizer.filter_documents_sync(
+            documents=documents, subject_id=subject_id, zedtoken=zedtoken
+        )
+        return result if self.return_metrics else result.authorized_documents
+
+    async def _filter(
+        self, input: list[Document] | dict[str, Any], config: RunnableConfig
+    ) -> list[Document] | AuthorizationResult:
+        documents, subject_id, zedtoken = self._parse(input, config)
+        result = await self.authorizer.filter_documents(
+            documents=documents, subject_id=subject_id, zedtoken=zedtoken
+        )
+        return result if self.return_metrics else result.authorized_documents
+
+    def _parse(
+        self,
+        input: list[Document] | dict[str, Any],
+        config: RunnableConfig | None,
+    ) -> tuple[list[Document], str, str | None]:
+        """
+        Get the documents from the input, and the subject and ZedToken from config: the
+        user LangGraph Server authenticated, else the run's context, else configurable.
+        """
         if isinstance(input, list):
             documents = input
         elif isinstance(input, dict):
@@ -115,55 +181,11 @@ class SpiceDBAuthFilter(Runnable):
         else:
             raise ValueError(f"Unsupported input type: {type(input)}")  # noqa: TRY004 -- public API; switching to TypeError would break callers
 
-        # Get subject_id from config or use default
-        subject_id = self._get_subject_id(config)
-
+        subject_id = subject_id_from(config, self.default_subject_id)
         if not subject_id:
             raise ValueError(
-                "subject_id must be provided either in constructor or in config. "
-                "Example: config={'configurable': {'subject_id': 'alice'}}"
+                "subject_id must be provided in config, in the LangGraph run's context, "
+                "or in the constructor. Example: config={'configurable': {'subject_id': 'alice'}}"
             )
 
-        # Filter documents
-        result = await self.authorizer.filter_documents(
-            documents=documents,
-            subject_id=subject_id,
-        )
-
-        # Return based on return_metrics flag
-        if self.return_metrics:
-            return result
-        else:
-            return result.authorized_documents
-
-    def _get_subject_id(self, config: RunnableConfig | None) -> str | None:
-        """Extract subject_id from config or use default."""
-        if config and "configurable" in config:
-            subject_id = config["configurable"].get("subject_id")
-            if subject_id:
-                return subject_id
-        return self.default_subject_id
-
-    def with_config(self, subject_id: str | None = None, **kwargs) -> "SpiceDBAuthFilter":
-        """
-        Create a new instance with updated configuration.
-
-        Args:
-            subject_id: Subject ID to use for authorization
-            **kwargs: Additional config parameters
-
-        Returns:
-            New SpiceDBAuthFilter instance with updated config
-        """
-        new_filter = SpiceDBAuthFilter(
-            spicedb_endpoint=self.authorizer.spicedb_endpoint,
-            spicedb_token=self.authorizer.spicedb_token,
-            resource_type=self.authorizer.resource_type,
-            subject_type=self.authorizer.subject_type,
-            permission=self.authorizer.permission,
-            resource_id_key=self.authorizer.resource_id_key,
-            use_tls=self.authorizer.use_tls,
-            subject_id=subject_id or self.default_subject_id,
-            return_metrics=self.return_metrics,
-        )
-        return new_filter
+        return documents, subject_id, zedtoken_from(config)

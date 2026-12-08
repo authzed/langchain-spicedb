@@ -9,6 +9,8 @@ pip install -e ".[test]"
 pytest tests/unit_tests
 ```
 
+`test_examples.py` imports each example script to check it won't change a SpiceDB it didn't set up. It needs `python-dotenv`, and `tool_example.py` needs `langchain`; the `dev` extra installs both, and without them those tests skip.
+
 `test_retries.py` serves the fake SpiceDB below over a real local gRPC server that fails on demand, because retries happen in the gRPC channel the fake otherwise replaces.
 
 Two tests in `test_connection.py` start a small gRPC server and reach it through this machine's network address rather than `localhost`, the way a docker-compose client would. Some firewalls (macOS in stealth mode, for one) block that, and the tests skip.

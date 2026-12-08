@@ -1,6 +1,6 @@
 # Examples
 
-One runnable script per component. Each writes its own schema and test data at startup, replacing SpiceDB's schema and its `article` relationships, so point them at a throwaway SpiceDB.
+One runnable script per component. Each writes its own schema and test data at startup, replacing SpiceDB's schema and its `article` relationships, so point them at a throwaway SpiceDB. If the SpiceDB defines anything besides `user` and `article`, they stop before changing it.
 
 ## Set up
 

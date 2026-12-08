@@ -8,17 +8,18 @@ Designed for LangChain and LangGraph integrations with support for any vector st
 Example (LangChain):
     >>> from langchain_spicedb import SpiceDBAuthFilter
     >>>
-    >>> # ALL parameters are required for SpiceDB to make access decisions
+    >>> # Match these to your SpiceDB schema and your documents' metadata
     >>> auth = SpiceDBAuthFilter(
     ...     spicedb_endpoint="localhost:50051",
-    ...     spicedb_token="sometoken",
+    ...     spicedb_token="somerandomkeyhere",
     ...     subject_type="user",
     ...     resource_type="article",
     ...     resource_id_key="article_id",
     ...     permission="view",
     ... )
     >>>
-    >>> chain = retriever | auth.with_config(subject_id="alice") | prompt | llm
+    >>> chain = retriever | auth | prompt | llm
+    >>> await chain.ainvoke("question", config={"configurable": {"subject_id": "alice"}})
 
 Example (LangGraph):
     >>> from langchain_spicedb import create_check_permissions_node
@@ -26,7 +27,7 @@ Example (LangGraph):
     >>> graph = StateGraph(MyState)
     >>> graph.add_node("authorize", create_check_permissions_node(
     ...     spicedb_endpoint="localhost:50051",
-    ...     spicedb_token="sometoken",
+    ...     spicedb_token="somerandomkeyhere",
     ...     subject_type="user",
     ...     resource_type="article",
     ...     resource_id_key="article_id",
@@ -34,62 +35,35 @@ Example (LangGraph):
     ... ))
 """
 
-__version__ = "0.1.0"
+from importlib.metadata import PackageNotFoundError, version
 
-# Import LangChain components (if available)
-try:
-    from .langchain_runnable import SpiceDBAuthFilter  # noqa: F401
-
-    _has_langchain = True
-except ImportError:
-    _has_langchain = False
-
-# Import LangChain standard components (retrievers, tools)
-try:
-    from .retrievers import SpiceDBPreFilterRetriever  # noqa: F401
-
-    _has_retrievers = True
-except ImportError:
-    _has_retrievers = False
+from .core import MissingZedTokenError, PermissionCheckError, ZedTokenError
+from .langchain_runnable import SpiceDBAuthFilter
+from .langgraph_node import (
+    AuthorizationNode,
+    RAGAuthState,
+    create_check_permissions_node,
+    create_lookup_resources_node,
+)
+from .retrievers import SpiceDBPreFilterRetriever
+from .tools import SpiceDBBulkPermissionTool, SpiceDBPermissionTool
 
 try:
-    from .tools import SpiceDBBulkPermissionTool, SpiceDBPermissionTool  # noqa: F401
+    # The release workflow sets the version in pyproject.toml from the git tag
+    __version__ = version("langchain-spicedb")
+except PackageNotFoundError:  # a source checkout that was never installed
+    __version__ = "0.0.0"
 
-    _has_tools = True
-except ImportError:
-    _has_tools = False
-
-# Import LangGraph components (if available)
-try:
-    from .langgraph_node import (  # noqa: F401
-        AuthorizationNode,
-        RAGAuthState,
-        create_check_permissions_node,
-        create_lookup_resources_node,
-    )
-
-    _has_langgraph = True
-except ImportError:
-    _has_langgraph = False
-
-# Define public API - only LangChain and LangGraph components
-__all__ = []
-
-if _has_langchain:
-    __all__.extend(["SpiceDBAuthFilter"])
-
-if _has_retrievers:
-    __all__.extend(["SpiceDBPreFilterRetriever"])
-
-if _has_tools:
-    __all__.extend(["SpiceDBBulkPermissionTool", "SpiceDBPermissionTool"])
-
-if _has_langgraph:
-    __all__.extend(
-        [
-            "AuthorizationNode",
-            "RAGAuthState",
-            "create_check_permissions_node",
-            "create_lookup_resources_node",
-        ]
-    )
+__all__ = [
+    "AuthorizationNode",
+    "MissingZedTokenError",
+    "PermissionCheckError",
+    "RAGAuthState",
+    "SpiceDBAuthFilter",
+    "SpiceDBBulkPermissionTool",
+    "SpiceDBPermissionTool",
+    "SpiceDBPreFilterRetriever",
+    "ZedTokenError",
+    "create_check_permissions_node",
+    "create_lookup_resources_node",
+]

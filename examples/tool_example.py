@@ -15,8 +15,10 @@ import os
 
 from authzed.api.v1 import (
     Client,
+    DeleteRelationshipsRequest,
     ObjectReference,
     Relationship,
+    RelationshipFilter,
     RelationshipUpdate,
     SubjectReference,
     WriteRelationshipsRequest,
@@ -25,7 +27,6 @@ from authzed.api.v1 import (
 from dotenv import load_dotenv
 from grpcutil import bearer_token_credentials, insecure_bearer_token_credentials
 from langchain.agents import create_agent
-from langchain_openai import ChatOpenAI
 
 from langchain_spicedb import SpiceDBBulkPermissionTool, SpiceDBPermissionTool
 
@@ -54,11 +55,21 @@ RELATIONSHIPS = [
 ]
 
 
-async def setup_spicedb(endpoint: str, token: str, use_tls: bool = False):
-    """Write schema and seed relationships so the example is self-contained."""
+async def setup_spicedb(endpoint: str, token: str, use_tls: bool = False) -> str:
+    """
+    Write schema and seed relationships so the example is self-contained.
+
+    Returns the write's ZedToken. Checks that pass it see these relationships;
+    without it, SpiceDB may answer from data a few seconds old.
+    """
     creds = bearer_token_credentials(token) if use_tls else insecure_bearer_token_credentials(token)
     client = Client(endpoint, creds)
     await client.WriteSchema(WriteSchemaRequest(schema=SCHEMA))
+
+    # Clear all existing article relationships so this example starts from a known state
+    await client.DeleteRelationships(
+        DeleteRelationshipsRequest(relationship_filter=RelationshipFilter(resource_type="article"))
+    )
 
     updates = []
     for res_type, res_id, relation, sub_type, sub_id in RELATIONSHIPS:
@@ -74,9 +85,25 @@ async def setup_spicedb(endpoint: str, token: str, use_tls: bool = False):
                 ),
             )
         )
-    await client.WriteRelationships(WriteRelationshipsRequest(updates=updates))
+    response = await client.WriteRelationships(WriteRelationshipsRequest(updates=updates))
     print("✓ SpiceDB schema and relationships written")
     print()
+    return response.written_at.token
+
+
+def chat_model():
+    """
+    The chat model LLM_MODEL names, such as "anthropic:claude-sonnet-5-5" or
+    "openai:<model>", or None if it isn't set. Needs the `langchain` package, the
+    provider's integration (langchain-anthropic, langchain-openai, ...) and its API key.
+    """
+    model = os.getenv("LLM_MODEL")
+    if not model:
+        return None
+    from langchain.chat_models import init_chat_model
+
+    # Provider defaults for everything else: some models reject a non-default temperature
+    return init_chat_model(model)
 
 
 async def main():
@@ -96,7 +123,7 @@ async def main():
     print("  Subject Type: user")
     print()
 
-    await setup_spicedb(spicedb_endpoint, spicedb_token, use_tls)
+    zedtoken = await setup_spicedb(spicedb_endpoint, spicedb_token, use_tls)
 
     # Create SpiceDB permission checking tools
     permission_tool = SpiceDBPermissionTool(
@@ -116,7 +143,7 @@ async def main():
     )
 
     # Initialize LLM
-    llm = ChatOpenAI(api_key=os.getenv("OPENAI_API_KEY"), model="gpt-4o-mini", temperature=0)
+    llm = chat_model()
 
     # Create agent with SpiceDB tools
     tools = [permission_tool, bulk_permission_tool]
@@ -136,6 +163,9 @@ When a user asks about accessing resources:
 3. Provide clear, helpful responses about what they can and cannot do
 4. If they don't have access, politely explain they lack the required permission
 
+Permissions are always checked for the signed-in user. You cannot check
+permissions on behalf of anyone else.
+
 Available resource types: article
 Available permissions: view, edit, delete
 """,
@@ -147,8 +177,14 @@ Available permissions: view, edit, delete
     print("-" * 80)
     print()
 
+    # The signed-in user comes from config, never from the prompt, so the
+    # model cannot be talked into checking someone else's permissions.
+    # The ZedToken makes the checks see the relationships written above.
+    as_alice = {"configurable": {"subject_id": "alice", "zedtoken": zedtoken}}
+
     result = await agent.ainvoke(
-        {"messages": [{"role": "user", "content": "Can user alice view article 123?"}]}
+        {"messages": [{"role": "user", "content": "Can I view article 123?"}]},
+        config=as_alice,
     )
     print(f"\nAgent Response:\n{result['messages'][-1].content}")
     print()
@@ -165,10 +201,11 @@ Available permissions: view, edit, delete
             "messages": [
                 {
                     "role": "user",
-                    "content": "Which of these articles can user alice view: 123, 456, 789?",
+                    "content": "Which of these articles can I view: 123, 456, 789?",
                 }
             ]
-        }
+        },
+        config=as_alice,
     )
     print(f"\nAgent Response:\n{result['messages'][-1].content}")
     print()
@@ -181,7 +218,8 @@ Available permissions: view, edit, delete
     print()
 
     result = await agent.ainvoke(
-        {"messages": [{"role": "user", "content": "Can user alice edit article 101?"}]}
+        {"messages": [{"role": "user", "content": "Can I edit article 101?"}]},
+        config=as_alice,
     )
     print(f"\nAgent Response:\n{result['messages'][-1].content}")
     print()
@@ -198,10 +236,11 @@ Available permissions: view, edit, delete
             "messages": [
                 {
                     "role": "user",
-                    "content": "User bob wants to delete article 456. Check if they have permission and let me know what to tell them.",
+                    "content": "I want to delete article 456. Am I allowed to?",
                 }
             ]
-        }
+        },
+        config={"configurable": {"subject_id": "bob", "zedtoken": zedtoken}},
     )
     print(f"\nAgent Response:\n{result['messages'][-1].content}")
     print()
@@ -235,7 +274,8 @@ async def direct_tool_usage():
     # Direct async check 1
     print("1. Async check - Can tim view article 123?")
     result = await permission_tool.ainvoke(
-        {"subject_id": "tim", "resource_id": "123", "permission": "view"}
+        {"resource_id": "123", "permission": "view"},
+        config={"configurable": {"subject_id": "tim"}},
     )
     print(f"   Result: {result}")
     print()
@@ -243,7 +283,8 @@ async def direct_tool_usage():
     # Direct async check 2
     print("2. Async check - Can alice view article 456?")
     result = await permission_tool.ainvoke(
-        {"subject_id": "alice", "resource_id": "456", "permission": "view"}
+        {"resource_id": "456", "permission": "view"},
+        config={"configurable": {"subject_id": "alice"}},
     )
     print(f"   Result: {result}")
     print()
@@ -258,7 +299,8 @@ async def direct_tool_usage():
 
     print("3. Bulk check - Which articles can tim view?")
     result = await bulk_tool.ainvoke(
-        {"subject_id": "tim", "resource_ids": "123,456,789", "permission": "view"}
+        {"resource_ids": "123,456,789", "permission": "view"},
+        config={"configurable": {"subject_id": "tim"}},
     )
     print(f"   Result: {result}")
     print()
@@ -268,7 +310,8 @@ async def direct_tool_usage():
     user = "tim"
     article = "123"
     can_view = await permission_tool.ainvoke(
-        {"subject_id": user, "resource_id": article, "permission": "view"}
+        {"resource_id": article, "permission": "view"},
+        config={"configurable": {"subject_id": user}},
     )
 
     if can_view == "true":
@@ -310,7 +353,8 @@ async def multi_permission_workflow():
 
     for permission in permissions:
         result = await tool.ainvoke(
-            {"subject_id": user, "resource_id": article, "permission": permission}
+            {"resource_id": article, "permission": permission},
+            config={"configurable": {"subject_id": user}},
         )
         results[permission] = result == "true"
         status = "✓" if results[permission] else "✗"
@@ -331,20 +375,19 @@ if __name__ == "__main__":
     print("Prerequisites:")
     print("1. SpiceDB running on localhost:50051 (or set SPICEDB_ENDPOINT)")
     print("2. Set SPICEDB_TOKEN environment variable")
-    print("3. Set OPENAI_API_KEY environment variable (for agent examples)")
+    print("3. Set LLM_MODEL (e.g. anthropic:claude-sonnet-5-5) and that provider's API key")
     print()
     print("Schema and test data are written automatically at startup.")
     print()
     print("=" * 80)
     print()
 
-    if os.getenv("OPENAI_API_KEY"):
-        # Run agent-based examples
+    if os.getenv("LLM_MODEL"):
         asyncio.run(main())
     else:
-        print("OpenAI API key not found. Running examples without agent...")
+        print("LLM_MODEL isn't set, and the agent example needs a chat model.")
         print()
 
-    # These examples work without OpenAI
+    # These work without a model, once a previous run has written the test data
     # asyncio.run(direct_tool_usage())
     # asyncio.run(multi_permission_workflow())

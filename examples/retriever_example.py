@@ -10,11 +10,14 @@ The filter is reusable across users — pass subject_id at call time via config.
 
 import asyncio
 import os
+import re
 
+import grpc
 from authzed.api.v1 import (
     Client,
     DeleteRelationshipsRequest,
     ObjectReference,
+    ReadSchemaRequest,
     Relationship,
     RelationshipFilter,
     RelationshipUpdate,
@@ -55,6 +58,32 @@ RELATIONSHIPS = [
 ]
 
 
+async def stop_unless_spicedb_is_ours(client: Client, endpoint: str) -> None:
+    """
+    Stop before changing a SpiceDB that holds more than the examples' data. This example
+    replaces the schema and deletes every article relationship, so it only runs on a
+    SpiceDB with no schema, or one that defines nothing but user and article.
+    """
+    try:
+        schema = (await client.ReadSchema(ReadSchemaRequest())).schema_text
+    except grpc.RpcError as error:
+        if error.code() == grpc.StatusCode.NOT_FOUND:  # no schema written yet
+            return
+        raise
+    found = re.findall(r"^\s*(?:definition|caveat)\s+([\w/]+)", schema, re.MULTILINE)
+    others = sorted(set(found) - {"user", "article"})
+    if others:
+        raise SystemExit(
+            f"Stopped: the SpiceDB at {endpoint} defines {', '.join(others)}, which the "
+            "examples don't use. They replace the schema and delete every article "
+            "relationship, so they only run on an empty SpiceDB or one they set up. Start "
+            "one just for them:\n\n"
+            "  docker run --rm -p 50052:50051 authzed/spicedb serve "
+            '--grpc-preshared-key "somerandomkeyhere"\n\n'
+            "then set SPICEDB_ENDPOINT=localhost:50052."
+        )
+
+
 async def setup_spicedb(endpoint: str, token: str, use_tls: bool = False) -> str:
     """
     Write schema and seed relationships so the example is self-contained.
@@ -64,6 +93,7 @@ async def setup_spicedb(endpoint: str, token: str, use_tls: bool = False) -> str
     """
     creds = bearer_token_credentials(token) if use_tls else insecure_bearer_token_credentials(token)
     client = Client(endpoint, creds)
+    await stop_unless_spicedb_is_ours(client, endpoint)
     await client.WriteSchema(WriteSchemaRequest(schema=SCHEMA))
 
     # Clear all existing article relationships so this example starts from a known state

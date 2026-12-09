@@ -1,142 +1,60 @@
-# langchain-spicedb Examples
+# Examples
 
-Working examples for every component in the library. See the [main README](../README.md) for component descriptions and decision guidance.
+One runnable script per component. Each writes its own schema and test data at startup, replacing SpiceDB's schema and its `article` relationships, so point them at a throwaway SpiceDB. If the SpiceDB defines anything besides `user` and `article`, they stop before changing it.
 
-## Setup
+## Set up
 
-### 1. Start SpiceDB
-
-```bash
-docker run --rm -p 50051:50051 \
-  authzed/spicedb serve \
-  --grpc-preshared-key "somerandomkeyhere" \
-  --grpc-no-tls
-```
-
-### 2. Configure Environment
-
-Create a `.env` file in the project root:
+Start SpiceDB:
 
 ```bash
-SPICEDB_ENDPOINT=localhost:50051
-SPICEDB_TOKEN=somerandomkeyhere
-OPENAI_API_KEY=sk-...        # Optional — only needed for LLM answer generation
-SUBJECT_ID=alice             # Optional — which user to test as
+docker run --rm -p 50051:50051 authzed/spicedb serve --grpc-preshared-key "somerandomkeyhere"
 ```
 
-### 3. Install the Package
+From the repository root, install the package, what the examples use, and the LangChain integration for your model provider:
 
 ```bash
-pip install -e ".[all]"
+pip install -e ".[langgraph]" langchain python-dotenv langchain-anthropic  # or langchain-openai, ...
 ```
 
-All examples write their own schema and seed their own test data at startup — no manual SpiceDB setup required.
-
----
-
-## Examples
-
-```
-examples/
-├── retriever_example.py               # SpiceDBAuthFilter — post-filter in LCEL chain
-├── prefilter_retriever_example.py     # SpiceDBPreFilterRetriever — pre-filter in LCEL chain
-├── langchain_example.py               # SpiceDBAuthFilter — low-level LCEL usage
-├── tool_example.py                    # SpiceDBPermissionTool / SpiceDBBulkPermissionTool
-├── langgraph_postfilter_example.py    # create_check_permissions_node — post-filter in LangGraph
-└── langgraph_prefilter_example.py     # create_lookup_resources_node — pre-filter in LangGraph
-```
-
----
-
-### `retriever_example.py` — Post-filter in LCEL
-
-Uses `SpiceDBAuthFilter` in an LCEL chain. A mock retriever fetches all documents; the auth filter removes any the user isn't authorized to see before the LLM sees them.
+The scripts read these environment variables, or a `.env` file in the repository root:
 
 ```bash
-python examples/retriever_example.py           # Filters docs only (no OpenAI needed)
-OPENAI_API_KEY=sk-... python examples/retriever_example.py  # Full RAG answer
+SPICEDB_ENDPOINT=localhost:50051       # the default
+SPICEDB_TOKEN=somerandomkeyhere        # the default
+LLM_MODEL=anthropic:claude-sonnet-5-5  # optional; turns on LLM answers
+ANTHROPIC_API_KEY=sk-ant-...           # the key for that provider, e.g. OPENAI_API_KEY for openai:
+SUBJECT_ID=alice                       # optional; the user for the LangGraph examples
 ```
 
-**What it shows:** Two users (`alice`, `tim`) getting different document sets from the same chain, passed at call time via `config={"configurable": {"subject_id": "..."}}`.
+`LLM_MODEL` is any `provider:model` string that LangChain's `init_chat_model` accepts, such as `anthropic:claude-sonnet-5-5` or `openai:<model>`. Without it, every script except `tool_example.py` still runs and shows which documents each user gets. With it, they also generate answers.
 
----
+## The scripts
 
-### `prefilter_retriever_example.py` — Pre-filter in LCEL
+| Script | Shows | Without `LLM_MODEL` |
+|---|---|---|
+| `retriever_example.py` | `SpiceDBAuthFilter` post-filtering an LCEL chain | Filters the same documents for alice, tim and a user with no access |
+| `prefilter_retriever_example.py` | `SpiceDBPreFilterRetriever` pre-filtering an LCEL chain | Prints the IDs each user's search is limited to, and what comes back |
+| `tool_example.py` | `SpiceDBPermissionTool` and `SpiceDBBulkPermissionTool` in a `create_agent` agent | Needs a model |
+| `langgraph_postfilter_example.py` | `create_check_permissions_node` in a retrieve, authorize, generate graph | Prints the graph, the authorized documents and the `auth_results` metrics |
+| `langgraph_prefilter_example.py` | `create_lookup_resources_node` replacing the retrieve step | Prints the graph and which articles were never fetched |
 
-Uses `SpiceDBPreFilterRetriever`. Instead of fetching all docs and filtering, it calls SpiceDB's `LookupResources` first to get the user's authorized IDs, then runs a filtered vector search — unauthorized documents are never fetched.
-
-```bash
-python examples/prefilter_retriever_example.py
-OPENAI_API_KEY=sk-... python examples/prefilter_retriever_example.py
-```
-
-**What it shows:** The vector store receives a filter containing only authorized IDs (printed in the output), so the search scope is restricted before any retrieval happens. Uses `retriever.with_config(subject_id=...)` to switch users.
-
----
-
-### `langchain_example.py` — Low-level LCEL
-
-Direct `SpiceDBAuthFilter` usage in an LCEL chain without a wrapper retriever. Useful as a reference for custom chain construction.
+Run any of them from the repository root:
 
 ```bash
-python examples/langchain_example.py
-```
-
----
-
-### `tool_example.py` — Agent Permission Checks
-
-Uses `SpiceDBPermissionTool` and `SpiceDBBulkPermissionTool` to give a LangChain agent the ability to check permissions. Runs four agent queries covering single checks, bulk checks, different permission types, and denial handling.
-
-```bash
-OPENAI_API_KEY=sk-... python examples/tool_example.py
-```
-
-**What it shows:** An agent reasoning about permissions — explaining to the user what they can and cannot do, and why.
-
----
-
-### `langgraph_postfilter_example.py` — Post-filter in LangGraph
-
-Uses `create_check_permissions_node` in a 3-node LangGraph graph: `retrieve → authorize → generate`. The authorize node filters `retrieved_documents` from state and writes `authorized_documents` + `auth_results` (metrics) back to state.
-
-```bash
-python examples/langgraph_postfilter_example.py
+python examples/retriever_example.py
 SUBJECT_ID=tim python examples/langgraph_postfilter_example.py
 ```
 
-**What it shows:** Graph structure inspection (nodes, edges), live execution trace, and authorization metrics (total retrieved, authorized, latency, denied IDs).
+Like a server would, every script passes the user at call time: in `config={"configurable": {"subject_id": ...}}` for chains, retrievers and tools, and in `context=` for LangGraph. `schema.zed` is the schema they write, if you'd rather load it yourself with `zed schema write`.
 
----
+## If something goes wrong
 
-### `langgraph_prefilter_example.py` — Pre-filter in LangGraph
-
-Uses `create_lookup_resources_node` in a 2-node graph: `retrieve_authorized → generate`. The single node calls `LookupResources` and runs the filtered vector search — no separate retrieve step.
+Check that SpiceDB is running and ask it directly:
 
 ```bash
-python examples/langgraph_prefilter_example.py
-SUBJECT_ID=alice python examples/langgraph_prefilter_example.py
+docker ps | grep spicedb
+zed permission check article:123 view user:tim \
+  --endpoint localhost:50051 --token somerandomkeyhere --insecure
 ```
 
-**What it shows:** How the pre-filter graph is simpler (2 nodes vs 3), the vector store filter being applied with only authorized IDs, and which articles were skipped entirely.
-
----
-
-## Troubleshooting
-
-See the [Configuration Guide](../docs/configuration.md#troubleshooting) for connection errors, missing documents, schema errors, and async issues.
-
-**Quick checks:**
-```bash
-docker ps | grep spicedb          # Is SpiceDB running?
-echo $SPICEDB_ENDPOINT            # Is the endpoint set?
-zed permission check article:123 view user:tim  # Does the permission exist?
-```
-
----
-
-## Further Reading
-
-- [Configuration Guide](../docs/configuration.md) — TLS, fail-open, bulk checks, production setup
-- [LangGraph Guide](../docs/langgraph-guide.md) — Custom state, reusable nodes, advanced patterns
-- [SpiceDB Documentation](https://authzed.com/docs)
+The configuration guide's [troubleshooting section](../docs/configuration.md#when-something-looks-wrong) covers connection errors, empty results and schema errors.

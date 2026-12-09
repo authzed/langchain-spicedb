@@ -17,11 +17,14 @@ Schema and test data are written automatically at startup.
 
 import asyncio
 import os
+import re
 
+import grpc
 from authzed.api.v1 import (
     Client,
     DeleteRelationshipsRequest,
     ObjectReference,
+    ReadSchemaRequest,
     Relationship,
     RelationshipFilter,
     RelationshipUpdate,
@@ -64,27 +67,59 @@ RELATIONSHIPS = [
 SAMPLE_DOCS = [
     Document(
         page_content="Python is a high-level programming language known for its simplicity.",
-        metadata={"article_id": "123"},
+        metadata={"resource_id": "123"},
     ),
     Document(
         page_content="JavaScript is primarily used for web development and runs in browsers.",
-        metadata={"article_id": "456"},
+        metadata={"resource_id": "456"},
     ),
     Document(
         page_content="Machine learning enables computers to learn patterns from data.",
-        metadata={"article_id": "789"},
+        metadata={"resource_id": "789"},
     ),
     Document(
         page_content="SpiceDB is an authorization database based on Google Zanzibar.",
-        metadata={"article_id": "101"},
+        metadata={"resource_id": "101"},
     ),
 ]
 
 
-async def setup_spicedb(endpoint: str, token: str, use_tls: bool = False):
-    """Write schema and seed relationships so the example is self-contained."""
+async def stop_unless_spicedb_is_ours(client: Client, endpoint: str) -> None:
+    """
+    Stop before changing a SpiceDB that holds more than the examples' data. This example
+    replaces the schema and deletes every article relationship, so it only runs on a
+    SpiceDB with no schema, or one that defines nothing but user and article.
+    """
+    try:
+        schema = (await client.ReadSchema(ReadSchemaRequest())).schema_text
+    except grpc.RpcError as error:
+        if error.code() == grpc.StatusCode.NOT_FOUND:  # no schema written yet
+            return
+        raise
+    found = re.findall(r"^\s*(?:definition|caveat)\s+([\w/]+)", schema, re.MULTILINE)
+    others = sorted(set(found) - {"user", "article"})
+    if others:
+        raise SystemExit(
+            f"Stopped: the SpiceDB at {endpoint} defines {', '.join(others)}, which the "
+            "examples don't use. They replace the schema and delete every article "
+            "relationship, so they only run on an empty SpiceDB or one they set up. Start "
+            "one just for them:\n\n"
+            "  docker run --rm -p 50052:50051 authzed/spicedb serve "
+            '--grpc-preshared-key "somerandomkeyhere"\n\n'
+            "then set SPICEDB_ENDPOINT=localhost:50052."
+        )
+
+
+async def setup_spicedb(endpoint: str, token: str, use_tls: bool = False) -> str:
+    """
+    Write schema and seed relationships so the example is self-contained.
+
+    Returns the write's ZedToken. Checks that pass it see these relationships;
+    without it, SpiceDB may answer from data a few seconds old.
+    """
     creds = bearer_token_credentials(token) if use_tls else insecure_bearer_token_credentials(token)
     client = Client(endpoint, creds)
+    await stop_unless_spicedb_is_ours(client, endpoint)
     await client.WriteSchema(WriteSchemaRequest(schema=SCHEMA))
 
     # Clear all existing article relationships so this example starts from a known state
@@ -106,9 +141,10 @@ async def setup_spicedb(endpoint: str, token: str, use_tls: bool = False):
                 ),
             )
         )
-    await client.WriteRelationships(WriteRelationshipsRequest(updates=updates))
+    response = await client.WriteRelationships(WriteRelationshipsRequest(updates=updates))
     print("✓ SpiceDB schema and relationships written")
     print()
+    return response.written_at.token
 
 
 class MockVectorStore:
@@ -116,19 +152,19 @@ class MockVectorStore:
     In-memory vector store for demonstration.
 
     Accepts Pinecone-style metadata filters:
-        {"article_id": {"$in": ["123", "456"]}}
+        {"resource_id": {"$in": ["123", "456"]}}
 
     In production, replace with Pinecone, Chroma, FAISS, Weaviate, etc.
     """
 
     def __init__(self, docs: list):
-        self._docs = {d.metadata["article_id"]: d for d in docs}
+        self._docs = {d.metadata["resource_id"]: d for d in docs}
 
     async def asimilarity_search(
         self, query: str, k: int = 4, filter: dict | None = None, **kwargs
     ) -> list:
-        if filter and "article_id" in filter:
-            allowed_ids = set(filter["article_id"]["$in"])
+        if filter and "resource_id" in filter:
+            allowed_ids = set(filter["resource_id"]["$in"])
             print(f"  → Pre-filter applied: searching only article IDs {sorted(allowed_ids)}")
             candidates = [d for aid, d in self._docs.items() if aid in allowed_ids]
         else:
@@ -143,6 +179,21 @@ class MockVectorStore:
         return sorted(candidates, key=score, reverse=True)[:k]
 
 
+def chat_model():
+    """
+    The chat model LLM_MODEL names, such as "anthropic:claude-sonnet-5-5" or
+    "openai:<model>", or None if it isn't set. Needs the `langchain` package, the
+    provider's integration (langchain-anthropic, langchain-openai, ...) and its API key.
+    """
+    model = os.getenv("LLM_MODEL")
+    if not model:
+        return None
+    from langchain.chat_models import init_chat_model
+
+    # Provider defaults for everything else: some models reject a non-default temperature
+    return init_chat_model(model)
+
+
 async def generate_node(state: RAGAuthState) -> dict:
     """Generate answer from authorized documents."""
     docs = state["authorized_documents"]
@@ -150,23 +201,20 @@ async def generate_node(state: RAGAuthState) -> dict:
 
     context = "\n\n".join(doc.page_content for doc in docs)
 
-    openai_key = os.getenv("OPENAI_API_KEY")
-    if openai_key:
-        from langchain_openai import ChatOpenAI
-
+    llm = chat_model()
+    if llm:
         prompt = ChatPromptTemplate.from_messages(
             [
                 ("system", "Answer the question using only the provided context. Be concise."),
                 ("human", "Question: {question}\n\nContext:\n{context}"),
             ]
         )
-        llm = ChatOpenAI(model="gpt-4o-mini", temperature=0)
         messages = prompt.format_messages(question=state["question"], context=context)
         response = await llm.ainvoke(messages)
         answer = response.content
     else:
         answer = (
-            f"[No OpenAI key — showing authorized context directly]\n\n"
+            f"[LLM_MODEL not set: showing the authorized context instead]\n\n"
             f"Question: {state['question']}\n\n"
             f"Authorized documents ({len(docs)}):\n{context}"
         )
@@ -185,7 +233,7 @@ async def main():
     use_tls = os.getenv("SPICEDB_TLS", "false").lower() == "true"
     subject_id = os.getenv("SUBJECT_ID", "tim")
 
-    await setup_spicedb(spicedb_endpoint, spicedb_token, use_tls)
+    zedtoken = await setup_spicedb(spicedb_endpoint, spicedb_token, use_tls)
 
     vector_store = MockVectorStore(SAMPLE_DOCS)
 
@@ -200,7 +248,7 @@ async def main():
         "retrieve_authorized",
         create_lookup_resources_node(
             vector_store=vector_store,
-            filter_factory=lambda ids: {"filter": {"article_id": {"$in": ids}}},
+            filter_factory=lambda ids: {"filter": {"resource_id": {"$in": ids}}},
             spicedb_endpoint=spicedb_endpoint,
             spicedb_token=spicedb_token,
             resource_type="article",
@@ -264,9 +312,12 @@ async def main():
 
     result = await app.ainvoke(
         {
-            "question": "What is JS?",
-            "subject_id": subject_id,
-        }
+            "question": "What is Python?",
+            # The ZedToken makes the checks see the relationships written above
+            "zedtoken": zedtoken,
+        },
+        # The user goes in the run's context, which graph nodes can't change
+        context={"subject_id": subject_id},
     )
 
     print()
@@ -288,11 +339,11 @@ async def main():
     authorized = result.get("authorized_documents", [])
     print(f"Subject '{subject_id}' received {len(authorized)} authorized document(s):")
     for doc in authorized:
-        aid = doc.metadata["article_id"]
+        aid = doc.metadata["resource_id"]
         print(f"  ✓ article {aid}: {doc.page_content}")
 
-    all_ids = {d.metadata["article_id"] for d in SAMPLE_DOCS}
-    authorized_ids = {d.metadata["article_id"] for d in authorized}
+    all_ids = {d.metadata["resource_id"] for d in SAMPLE_DOCS}
+    authorized_ids = {d.metadata["resource_id"] for d in authorized}
     denied_ids = sorted(all_ids - authorized_ids)
     if denied_ids:
         print(f"\nArticles not fetched (not in {subject_id}'s authorized set): {denied_ids}")
@@ -304,6 +355,7 @@ if __name__ == "__main__":
     print("Prerequisites:")
     print("1. SpiceDB running on localhost:50051 (or set SPICEDB_ENDPOINT)")
     print("2. Set SPICEDB_TOKEN environment variable")
+    print("3. Optional: LLM_MODEL (e.g. anthropic:claude-sonnet-5-5) plus that provider's key")
     print()
     print("Schema and test data are written automatically at startup.")
     print()

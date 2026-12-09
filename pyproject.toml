@@ -1,5 +1,6 @@
 [build-system]
-requires = ["setuptools>=45", "wheel"]
+# 77 is the first release that understands the SPDX `license` string below
+requires = ["setuptools>=77", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -27,34 +28,46 @@ classifiers = [
 ]
 
 dependencies = [
-    "authzed>=0.7.0",
-    "grpcio>=1.50.0",
-    "grpcio-tools>=1.50.0",
+    # 0.18.1 is the first release with InsecureClient, which the README quick start uses
+    # (0.18.0 was never published)
+    "authzed>=0.18.1",
+    "grpcio>=1.63.0",
+    "langchain-core>=1.0.0",
+    # authzed 0.18.1's generated code needs 5.27.3, though it only asks for 5.26
+    "protobuf>=5.27.3",
+    # langsmith 0.16.6, which langchain-core pulls in, fails to import below 2.9.0
+    # (NameError: FeedbackConfigSchema) but only asks for pydantic>=2
+    "pydantic>=2.9.0",
 ]
 
 [project.optional-dependencies]
-langchain = [
-    "langchain-core>=0.1.0",
-]
+# Kept so existing `pip install langchain-spicedb[langchain]` commands still work;
+# langchain-core is now a required dependency
+langchain = []
 langgraph = [
-    "langgraph>=0.0.20",
+    "langgraph>=1.0.0",
 ]
 all = [
-    "langchain-core>=0.1.0",
-    "langgraph>=0.0.20",
+    "langgraph>=1.0.0",
 ]
 dev = [
     "pytest>=7.0.0",
     "pytest-asyncio>=0.21.0",
     "pytest-mock>=3.12.0",
+    # The unit tests run the LangGraph nodes inside real graphs
+    "langgraph>=1.0.0",
     "python-dotenv>=1.0.0",
-    "langchain-openai>=0.0.5",
+    # The examples use init_chat_model and create_agent; add your model provider's
+    # integration (langchain-anthropic, langchain-openai, ...) yourself
+    "langchain>=1.0.0",
     "langchain-tests>=0.3.0",
 ]
 test = [
     "pytest>=7.0.0",
     "pytest-asyncio>=0.21.0",
     "pytest-mock>=3.12.0",
+    # The unit tests run the LangGraph nodes inside real graphs
+    "langgraph>=1.0.0",
     "langchain-tests>=0.3.0",
 ]
 

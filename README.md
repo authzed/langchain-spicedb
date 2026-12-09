@@ -2,15 +2,15 @@
 
 ## Intro (human-authored)
 
-SpiceDB is an open-source permissions database inspired by Google’s [Zanzibar](https://zanzibar.tech) paper for building fine-grained, relationship-based authorization (ReBAC) at scale. It is used by companies such as OpenAI, Turo, Reddit, Zoom and many more for their access control. 
+SpiceDB is an open-source permissions database inspired by Google’s [Zanzibar](https://zanzibar.tech) paper for building fine-grained, relationship-based authorization (ReBAC) at scale. It is used by companies such as OpenAI, Turo, Reddit, Zoom and many more for their access control.
 
 This library makes it easy to integrate SpiceDB into your AI Applications that use langchain. For a production-like example of this library in action check out this [Agentic RAG with fine-grained authz](https://github.com/authzed/examples/tree/main/agentic-rag-authorization) repo.
 
-## A typical usecase
+## A typical use case
 
 Say you ask your company's AI assistant what's on the Q3 roadmap. It searches the wiki, pulls the five most relevant chunks and hands them to the LLM. One of those chunks comes from a board deck you were never meant to see. Nothing stopped it: the vector store has no idea who you are, and the LLM summarizes whatever it's given.
 
-**langchain-spicedb** checks every chunk against [SpiceDB](https://github.com/authzed/spicedb)  before the model reads it. It ships as ordinary LangChain and LangGraph components that fit the chain or graph you already have, with any vector store. Web apps check permissions on every request; an LLM reading your documents deserves the same. The library and the principles mentioned here can also be used to build access control for AI Agents.
+**langchain-spicedb** checks every chunk against [SpiceDB](https://github.com/authzed/spicedb) before the model reads it. It ships as ordinary LangChain and LangGraph components that fit the chain or graph you already have, with any vector store. Web apps check permissions on every request; an LLM reading your documents deserves the same. The library and the principles mentioned here can also be used to build access control for AI Agents.
 
 ## Two ways to keep the wrong chunks out
 
@@ -38,7 +38,7 @@ flowchart LR
 
 **Pre-filtering** asks SpiceDB for every document the user can see, turns that list into a vector store filter, and then searches. It suits users who see a small slice of a big corpus, and struggles when the slice is big, because the filter has to carry every allowed ID.
 
-The post-filtering technique is more commonly used but it would depend on your usecase.
+The post-filtering technique is more commonly used but it would depend on your use case.
 
 ## Install
 
@@ -278,7 +278,7 @@ You still have to fill it in from your authenticated session, not from anything 
 
 Use an ID that never changes, such as your identity provider's `sub` claim. Email addresses change, and SpiceDB doesn't allow `@` in IDs, so a check for `alice@example.com` fails with `INVALID_ARGUMENT`.
 
-### Upgrading from 0.2
+## Upgrading from 0.2
 
 The changes you're most likely to hit:
 

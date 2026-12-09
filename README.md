@@ -1,8 +1,16 @@
 # langchain-spicedb
 
+## Intro (human-authored)
+
+SpiceDB is an open-source permissions database inspired by Google’s [Zanzibar](https://zanzibar.tech) paper for building fine-grained, relationship-based authorization (ReBAC) at scale. It is used by companies such as OpenAI, Turo, Reddit, Zoom and many more for their access control. 
+
+This library makes it easy to integrate SpiceDB into your AI Applications that use langchain. For a production-like example of this library in action check out this [Agentic RAG with fine-grained authz](https://github.com/authzed/examples/tree/main/agentic-rag-authorization) repo.
+
+## A typical usecase
+
 Say you ask your company's AI assistant what's on the Q3 roadmap. It searches the wiki, pulls the five most relevant chunks and hands them to the LLM. One of those chunks comes from a board deck you were never meant to see. Nothing stopped it: the vector store has no idea who you are, and the LLM summarizes whatever it's given.
 
-**langchain-spicedb** checks every chunk against [SpiceDB](https://github.com/authzed/spicedb), an open source permissions database based on Google's [Zanzibar](https://authzed.com/zanzibar) paper, before the model reads it. It ships as ordinary LangChain and LangGraph components that fit the chain or graph you already have, with any vector store. Web apps check permissions on every request; an LLM reading your documents deserves the same.
+**langchain-spicedb** checks every chunk against [SpiceDB](https://github.com/authzed/spicedb)  before the model reads it. It ships as ordinary LangChain and LangGraph components that fit the chain or graph you already have, with any vector store. Web apps check permissions on every request; an LLM reading your documents deserves the same. The library and the principles mentioned here can also be used to build access control for AI Agents.
 
 ## Two ways to keep the wrong chunks out
 
@@ -30,7 +38,7 @@ flowchart LR
 
 **Pre-filtering** asks SpiceDB for every document the user can see, turns that list into a vector store filter, and then searches. It suits users who see a small slice of a big corpus, and struggles when the slice is big, because the filter has to carry every allowed ID.
 
-Start with post-filtering. Switch when answers come back thin.
+The post-filtering technique is more commonly used but it would depend on your usecase.
 
 ## Install
 
@@ -39,19 +47,6 @@ pip install langchain-spicedb
 ```
 
 That includes LangChain support. For LangGraph, use `pip install "langchain-spicedb[langgraph]"`. You'll need Python 3.11 or later.
-
-### Upgrading from 0.2
-
-The changes you're most likely to hit:
-
-- The agent tools and the LangGraph nodes no longer take the user from tool arguments or graph state. Pass it in `config={"configurable": {"subject_id": ...}}`, or for a graph, `context={"subject_id": ...}`.
-- The post-filter nodes no longer accept `auth_config` in state. Build one node per kind of check.
-- Post-filtering raises `PermissionCheckError` when SpiceDB can't evaluate a resource, instead of treating it as denied.
-- The pre-filter components drop results whose `resource_id_key` (default `"resource_id"`) isn't an ID SpiceDB returned. Set it if your chunks use another key.
-- `with_config` returns a standard `RunnableBinding`. `with_config(subject_id=...)` and `with_config("alice")` still work but are deprecated, and other keywords, such as the retriever's `k`, are ignored.
-- Python 3.11+, `langchain-core` 1.0+ and `pydantic` 2.9+ are required.
-
-The [changelog](CHANGELOG.md) has the full migration table.
 
 ## Quick start: two users, one vector store
 
@@ -177,7 +172,7 @@ answer = rag.invoke(
 
 Bob's prompt only ever contains the roadmap. The salary bands never reach the model, so no clever prompt can coax them out of it.
 
-## Pick the piece that fits
+## Which component to choose?
 
 | Component | Use it to |
 |---|---|
@@ -283,7 +278,20 @@ You still have to fill it in from your authenticated session, not from anything 
 
 Use an ID that never changes, such as your identity provider's `sub` claim. Email addresses change, and SpiceDB doesn't allow `@` in IDs, so a check for `alice@example.com` fails with `INVALID_ARGUMENT`.
 
-## When in doubt, it says no
+### Upgrading from 0.2
+
+The changes you're most likely to hit:
+
+- The agent tools and the LangGraph nodes no longer take the user from tool arguments or graph state. Pass it in `config={"configurable": {"subject_id": ...}}`, or for a graph, `context={"subject_id": ...}`.
+- The post-filter nodes no longer accept `auth_config` in state. Build one node per kind of check.
+- Post-filtering raises `PermissionCheckError` when SpiceDB can't evaluate a resource, instead of treating it as denied.
+- The pre-filter components drop results whose `resource_id_key` (default `"resource_id"`) isn't an ID SpiceDB returned. Set it if your chunks use another key.
+- `with_config` returns a standard `RunnableBinding`. `with_config(subject_id=...)` and `with_config("alice")` still work but are deprecated, and other keywords, such as the retriever's `k`, are ignored.
+- Python 3.11+, `langchain-core` 1.0+ and `pydantic` 2.9+ are required.
+
+The [changelog](CHANGELOG.md) has the full migration table.
+
+## Fail closed
 
 - SpiceDB errors (unreachable, wrong token, unknown resource type) are raised, never swallowed. A network blip doesn't hand anyone extra documents.
 - If SpiceDB can't evaluate a check, say for a permission that doesn't exist, you get a `PermissionCheckError`, not a silent "denied".
@@ -295,7 +303,7 @@ Use an ID that never changes, such as your identity provider's `sub` claim. Emai
 
 SpiceDB answers most reads from a snapshot that can be a few seconds old (`minimize_latency`). Right after you share a document, a check may not see the share yet. Right after you revoke access, the user can still read the document for a few seconds.
 
-A **ZedToken** fixes that. Every write returns one, and passing it with the next request tells SpiceDB to answer from data at least that fresh (`at_least_as_fresh`), still using its cache:
+A **ZedToken** fixes that. It is an opaque, encoded string in SpiceDB that represents a specific point-in-time snapshot. Every write returns one, and passing it with the next request tells SpiceDB to answer from data at least that fresh (`at_least_as_fresh`), still using its cache:
 
 ```python
 written = spicedb.WriteRelationships(WriteRelationshipsRequest(updates=updates))

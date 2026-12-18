@@ -452,8 +452,10 @@ class SpiceDBAuthorizer:
         self._sync_stub_lock = threading.Lock()
         self._async_stubs = threading.local()
 
+    # copy.copy and copy.deepcopy call these, as pickle does; the library itself never
+    # pickles. Without them, copying a component, such as tool.model_copy(deep=True),
+    # fails on the lock or an open channel. A copy leaves those out and opens its own.
     def __getstate__(self) -> dict[str, Any]:
-        # Channels and locks can't be copied or pickled, so a copy opens its own
         state = self.__dict__.copy()
         for name in ("_sync_stub", "_sync_stub_lock", "_async_stubs"):
             del state[name]

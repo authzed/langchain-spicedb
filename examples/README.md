@@ -1,6 +1,6 @@
 # Examples
 
-One runnable script per component. Each writes its own schema and test data at startup, replacing SpiceDB's schema and its `article` relationships, so point them at a throwaway SpiceDB. If the SpiceDB defines anything besides `user` and `article`, they stop before changing it.
+One runnable script per component. Each writes the schema and its test data at startup, replacing SpiceDB's schema and its `article` relationships, so point them at a throwaway SpiceDB. If the SpiceDB defines anything besides `user` and `article`, they stop before changing it.
 
 ## Set up
 
@@ -45,7 +45,9 @@ python examples/retriever_example.py
 SUBJECT_ID=tim python examples/langgraph_postfilter_example.py
 ```
 
-Like a server would, every script passes the user at call time: in `config={"configurable": {"subject_id": ...}}` for chains, retrievers and tools, and in `context=` for LangGraph. `schema.zed` is the schema they write, if you'd rather load it yourself with `zed schema write`.
+Like a server would, every script passes the user at call time: in `config={"configurable": {"subject_id": ...}}` for chains, retrievers and tools, and in `context=` for LangGraph.
+
+`common.py` holds the setup the scripts share: the check that stops before changing a SpiceDB they didn't set up, writing `schema.zed` and each script's relationships, and the chat model `LLM_MODEL` names. Each script imports it from its own folder, so run them by path as above, not with `python -m`, and copy `common.py` along with any script you take elsewhere. To load the schema yourself, run `zed schema write examples/schema.zed`.
 
 ## If something goes wrong
 

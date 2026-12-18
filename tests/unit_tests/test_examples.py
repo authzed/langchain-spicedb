@@ -15,7 +15,8 @@ from .conftest import FakeRpcError
 # The examples load .env with it; the dev extra installs it, the test extra doesn't
 dotenv = pytest.importorskip("dotenv")
 
-EXAMPLES = sorted((Path(__file__).parents[2] / "examples").glob("*_example.py"))
+EXAMPLES_DIR = Path(__file__).parents[2] / "examples"
+EXAMPLES = sorted(EXAMPLES_DIR.glob("*_example.py"))
 CHANGES = ["WriteSchema", "DeleteRelationships", "WriteRelationships"]
 
 
@@ -46,6 +47,8 @@ class FakeClient:
 def example(request, monkeypatch):
     """The example module, imported without loading the repo's .env."""
     monkeypatch.setattr(dotenv, "load_dotenv", lambda *args, **kwargs: None)
+    # Each example imports common.py from its folder, as `python examples/<script>.py` does
+    monkeypatch.syspath_prepend(str(EXAMPLES_DIR))
     spec = importlib.util.spec_from_file_location(request.param.stem, request.param)
     module = importlib.util.module_from_spec(spec)
     try:
@@ -56,8 +59,10 @@ def example(request, monkeypatch):
 
 
 async def set_up(example, monkeypatch, client: FakeClient) -> None:
-    monkeypatch.setattr(example, "Client", lambda endpoint, credentials: client)
-    await example.setup_spicedb("localhost:50051", "somerandomkeyhere")
+    # Replace Client in the module that defines setup_spicedb, common.py today
+    setup_globals = example.setup_spicedb.__globals__
+    monkeypatch.setitem(setup_globals, "Client", lambda endpoint, credentials: client)
+    await example.setup_spicedb("localhost:50051", "somerandomkeyhere", example.RELATIONSHIPS)
 
 
 @pytest.mark.parametrize(
@@ -103,7 +108,8 @@ async def test_runs_on_a_spicedb_without_a_schema(example, monkeypatch):
 )
 @pytest.mark.asyncio
 async def test_runs_on_a_spicedb_the_examples_set_up(example, monkeypatch, schema):
-    client = FakeClient(schema=example.SCHEMA if schema == "SCHEMA" else schema)
+    own_schema = example.setup_spicedb.__globals__["SCHEMA"]
+    client = FakeClient(schema=own_schema if schema == "SCHEMA" else schema)
 
     await set_up(example, monkeypatch, client)
 

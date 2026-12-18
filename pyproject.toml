@@ -85,6 +85,10 @@ Issues = "https://github.com/authzed/langchain-spicedb/issues"
 [tool.ruff]
 line-length = 100
 
+[tool.ruff.lint.isort]
+# examples/common.py, which the example scripts import from their own folder
+known-local-folder = ["common"]
+
 [tool.pytest.ini_options]
 addopts = "-x"
 log_level = "debug"

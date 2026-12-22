@@ -16,11 +16,20 @@ from langchain_core.documents import Document
 from langchain_core.output_parsers import StrOutputParser
 from langchain_core.prompts import ChatPromptTemplate
 from langchain_core.runnables import RunnableLambda, RunnableParallel, RunnablePassthrough
-from langchain_openai import ChatOpenAI
 
 from langchain_spicedb import SpiceDBAuthFilter
 
+from common import chat_model, setup_spicedb
+
 load_dotenv()
+
+RELATIONSHIPS = [
+    ("article", "123", "viewer", "user", "tim"),
+    ("article", "123", "viewer", "user", "alice"),
+    ("article", "456", "editor", "user", "alice"),
+    ("article", "456", "deleter", "user", "tim"),
+    ("article", "789", "viewer", "user", "alice"),
+]
 
 
 async def main():
@@ -31,19 +40,22 @@ async def main():
 
     spicedb_endpoint = os.getenv("SPICEDB_ENDPOINT", "localhost:50051")
     spicedb_token = os.getenv("SPICEDB_TOKEN", "somerandomkeyhere")
+    use_tls = os.getenv("SPICEDB_TLS", "false").lower() == "true"
+
+    zedtoken = await setup_spicedb(spicedb_endpoint, spicedb_token, RELATIONSHIPS, use_tls)
 
     sample_docs = [
         Document(
             page_content="Python is a high-level programming language known for simplicity.",
-            metadata={"article_id": "123", "topic": "python"},
+            metadata={"resource_id": "123", "topic": "python"},
         ),
         Document(
             page_content="JavaScript is primarily used for web development.",
-            metadata={"article_id": "456", "topic": "javascript"},
+            metadata={"resource_id": "456", "topic": "javascript"},
         ),
         Document(
             page_content="SpiceDB is an authorization database for managing permissions.",
-            metadata={"article_id": "789", "topic": "authorization"},
+            metadata={"resource_id": "789", "topic": "authorization"},
         ),
     ]
 
@@ -54,15 +66,15 @@ async def main():
     def format_docs(docs):
         return "\n\n".join(d.page_content for d in docs)
 
-    llm = ChatOpenAI(api_key=os.getenv("OPENAI_API_KEY"), model="gpt-4o-mini", temperature=0)
+    llm = chat_model()
 
     auth = SpiceDBAuthFilter(
         spicedb_endpoint=spicedb_endpoint,
         spicedb_token=spicedb_token,
         resource_type="article",
         subject_type="user",
-        resource_id_key="article_id",
         permission="view",
+        use_tls=use_tls,
     )
 
     prompt = ChatPromptTemplate.from_messages(
@@ -102,14 +114,15 @@ async def main():
 
         answer = await chain.ainvoke(
             query,
-            config={"configurable": {"subject_id": user}},
+            # The ZedToken makes the checks see the relationships written above
+            config={"configurable": {"subject_id": user, "zedtoken": zedtoken}},
         )
         print(f"\nAnswer:\n{answer}")
         print()
 
 
-async def demo_without_openai():
-    """Run the authorization filter without calling OpenAI — for quick testing."""
+async def demo_without_llm():
+    """Run the authorization filter without a chat model, for quick testing."""
     print("=" * 80)
     print("SpiceDBAuthFilter Demo - Document Filtering Only")
     print("=" * 80)
@@ -117,11 +130,14 @@ async def demo_without_openai():
 
     spicedb_endpoint = os.getenv("SPICEDB_ENDPOINT", "localhost:50051")
     spicedb_token = os.getenv("SPICEDB_TOKEN", "somerandomkeyhere")
+    use_tls = os.getenv("SPICEDB_TLS", "false").lower() == "true"
+
+    zedtoken = await setup_spicedb(spicedb_endpoint, spicedb_token, RELATIONSHIPS, use_tls)
 
     sample_docs = [
-        Document(page_content="Article 1", metadata={"article_id": "123"}),
-        Document(page_content="Article 2", metadata={"article_id": "456"}),
-        Document(page_content="Article 3", metadata={"article_id": "789"}),
+        Document(page_content="Article 1", metadata={"resource_id": "123"}),
+        Document(page_content="Article 2", metadata={"resource_id": "456"}),
+        Document(page_content="Article 3", metadata={"resource_id": "789"}),
     ]
 
     auth = SpiceDBAuthFilter(
@@ -129,17 +145,17 @@ async def demo_without_openai():
         spicedb_token=spicedb_token,
         resource_type="article",
         subject_type="user",
-        resource_id_key="article_id",
         permission="view",
+        use_tls=use_tls,
     )
 
     for user in ["alice", "tim", "unauthorized_user"]:
         print(f"User: {user}")
         authorized = await auth.ainvoke(
             sample_docs,
-            config={"configurable": {"subject_id": user}},
+            config={"configurable": {"subject_id": user, "zedtoken": zedtoken}},
         )
-        ids = [d.metadata["article_id"] for d in authorized]
+        ids = [d.metadata["resource_id"] for d in authorized]
         print(f"  Authorized articles: {ids if ids else 'none'}")
         print()
 
@@ -149,10 +165,11 @@ if __name__ == "__main__":
     print("Prerequisites:")
     print("1. SpiceDB must be running on localhost:50051 (or set SPICEDB_ENDPOINT)")
     print("2. Set SPICEDB_TOKEN environment variable")
-    print("3. Set OPENAI_API_KEY environment variable (only needed for main())")
-    print("4. Schema and permissions must be configured in SpiceDB")
+    print("3. Optional: LLM_MODEL (e.g. anthropic:claude-sonnet-5-5) plus that provider's key")
     print()
-    if os.getenv("OPENAI_API_KEY"):
+    print("Schema and test data are written automatically at startup.")
+    print()
+    if os.getenv("LLM_MODEL"):
         asyncio.run(main())
     else:
-        asyncio.run(demo_without_openai())
+        asyncio.run(demo_without_llm())

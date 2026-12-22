@@ -1,729 +1,163 @@
-# Configuration Guide
+# Configuration
 
-Complete reference for configuring langchain-spicedb components.
+Every setting, what the components need from your documents, what they return, and what to check when answers look wrong.
 
-## Table of Contents
+## Connecting to SpiceDB
 
-- [Basic Configuration](#basic-configuration)
-- [Advanced Configuration](#advanced-configuration)
-- [Document Metadata Requirements](#document-metadata-requirements)
-- [Authorization Results](#authorization-results)
-- [Error Handling](#error-handling)
-- [Troubleshooting](#troubleshooting)
+Every component takes these:
 
-## Basic Configuration
+| Parameter | Default | What it does |
+|---|---|---|
+| `spicedb_endpoint` | `"localhost:50051"` | SpiceDB's gRPC address, as `host:port` |
+| `spicedb_token` | `"somerandomkeyhere"` | The preshared key SpiceDB was started with, as a `str` or `pydantic.SecretStr`. Stored as a `SecretStr` either way |
+| `use_tls` | `False` | Connect over TLS, trusting the system's root certificates |
+| `consistency` | `"minimize_latency"` | `"minimize_latency"` (a ZedToken is optional), `"at_least_as_fresh"` (a ZedToken is required) or `"fully_consistent"`. See [Fresh permissions need a ZedToken](../README.md#fresh-permissions-need-a-zedtoken) |
+| `timeout` | `None` | Seconds each SpiceDB request may take before it fails with `DEADLINE_EXCEEDED`, retries included. `None` waits indefinitely |
+| `max_attempts` | `4` | How many times to try a request that fails with `UNAVAILABLE` or `RESOURCE_EXHAUSTED`, which usually pass on their own (SpiceDB restarting, or shedding load). The waits between attempts are about 0.1s, 0.2s and 0.4s. `1` turns retries off; gRPC allows up to `5`. Other errors aren't retried |
 
-All SpiceDB components require these core parameters:
+With `use_tls=False`, the connection is plaintext and works with any host: `localhost`, a docker-compose service like `spicedb:50051`, or a Kubernetes service. The token is sent unencrypted too, so use plaintext only on your machine or a private network.
 
-```python
-from langchain_spicedb import SpiceDBRetriever, SpiceDBAuthFilter, SpiceDBPermissionTool
-
-# Basic configuration (all parameters required)
-config = {
-    "spicedb_endpoint": "localhost:50051",  # SpiceDB server address
-    "spicedb_token": "sometoken",  # Pre-shared authentication key
-    "resource_type": "article",  # Resource type from schema
-    "subject_type": "user",  # Subject type from schema (default: "user")
-    "permission": "view",  # Permission to check (default: "view")
-    "resource_id_key": "article_id",  # Metadata key for resource ID
-}
-```
-
-### SpiceDBRetriever Configuration
-
-```python
-from langchain_spicedb import SpiceDBRetriever
-
-retriever = SpiceDBRetriever(
-    base_retriever=vector_store.as_retriever(),  # Your existing retriever
-    subject_id="alice",  # User to authorize for
-    **config,
-)
-```
-
-### SpiceDBAuthFilter Configuration
-
-```python
-from langchain_spicedb import SpiceDBAuthFilter
-
-auth_filter = SpiceDBAuthFilter(
-    subject_id="alice",  # Can be set at runtime via config
-    **config,
-)
-
-# Or configure per-request:
-result = await auth_filter.ainvoke(docs, config={"configurable": {"subject_id": "bob"}})
-```
-
-### SpiceDBPermissionTool Configuration
-
-```python
-from langchain_spicedb import SpiceDBPermissionTool
-
-tool = SpiceDBPermissionTool(**config)
-
-# Subject ID provided when invoking the tool
-result = tool.invoke({"subject_id": "alice", "resource_id": "doc123", "permission": "view"})
-```
-
-## Advanced Configuration
-
-### TLS/SSL Configuration
-
-Enable TLS for production deployments:
-
-```python
-from langchain_spicedb import SpiceDBAuthorizer
-
-authorizer = SpiceDBAuthorizer(
-    spicedb_endpoint="spicedb.example.com:443",
-    spicedb_token="your-production-token",
-    use_tls=True,  # Enable TLS
-    resource_type="article",
-    subject_type="user",
-    permission="view",
-    resource_id_key="article_id",
-)
-```
-
-### Fail Open vs. Fail Closed
-
-Control behavior when SpiceDB is unavailable:
-
-```python
-# Fail Closed (Default - Recommended for Production)
-# Denies access if SpiceDB is unreachable
-authorizer = SpiceDBAuthorizer(
-    fail_open=False,  # Default
-    **config,
-)
-
-# Fail Open (Development/Testing Only)
-# Allows access if SpiceDB is unreachable
-authorizer = SpiceDBAuthorizer(fail_open=True, **config)
-```
-
-**Security Note**: Always use `fail_open=False` in production to ensure security.
-
-### Custom Subject and Permission Types
-
-Match your SpiceDB schema:
-
-```python
-# Example schema:
-# definition organization { ... }
-# definition document {
-#     relation owner: organization
-#     permission read = owner
-# }
-
-authorizer = SpiceDBAuthorizer(
-    spicedb_endpoint="localhost:50051",
-    spicedb_token="sometoken",
-    resource_type="document",  # From schema
-    subject_type="organization",  # From schema
-    permission="read",  # From schema
-    resource_id_key="doc_id",  # Metadata key
-)
-```
-
-### Bulk Permission Checks
-
-langchain-spicedb uses SpiceDB's native `CheckBulkPermissionsRequest` API for optimal performance. All permission checks for retrieved documents are batched into a single API call:
-
-```python
-retriever = SpiceDBRetriever(
-    base_retriever=vector_store.as_retriever(),
-    spicedb_endpoint="localhost:50051",
-    spicedb_token="sometoken",
-    subject_id="alice",
-    resource_type="article",
-    resource_id_key="article_id",
-    permission="view",
-    # Bulk checks happen automatically - no configuration needed
-)
-
-# When this returns 10 documents:
-docs = await retriever.ainvoke("query")
-# Only 1 API call is made to SpiceDB to check all 10 documents
-```
-
-**Performance Characteristics:**
-- **Single API call** regardless of document count
-- **Constant network latency** (no N+1 query problem)
-- **Efficient** for both 10 and 10,000 documents
-- **No manual batching required** - handled automatically
-
-**Comparison:**
-
-| Approach | API Calls | Network Latency | Efficiency |
-|----------|-----------|-----------------|------------|
-| Individual checks | N calls | N × latency | Poor |
-| **Bulk API (used by langchain-spicedb)** | **1 call** | **1 × latency** | **Excellent** |
-
-This is why langchain-spicedb performs well even with large document sets.
-
-### Environment Variables
-
-Load configuration from environment:
+The library doesn't read environment variables, so pass them in:
 
 ```python
 import os
-from langchain_spicedb import SpiceDBRetriever
 
-retriever = SpiceDBRetriever(
-    base_retriever=vector_store.as_retriever(),
-    spicedb_endpoint=os.getenv("SPICEDB_ENDPOINT", "localhost:50051"),
-    spicedb_token=os.getenv("SPICEDB_TOKEN"),
-    subject_id=os.getenv("USER_ID"),
-    resource_type="article",
-    resource_id_key="article_id",
-)
-```
+from pydantic import SecretStr
 
-## Document Metadata Requirements
-
-Your documents must include the resource ID in metadata:
-
-```python
-from langchain_core.documents import Document
-
-# Single document
-doc = Document(
-    page_content="Your content here...",
-    metadata={
-        "article_id": "doc123",  # Must match resource_id_key
-        "title": "Example Article",
-        "author": "Alice",
-    },
-)
-
-# Multiple documents
-docs = [
-    Document(page_content="Content 1", metadata={"article_id": "doc1"}),
-    Document(page_content="Content 2", metadata={"article_id": "doc2"}),
-]
-```
-
-### Metadata Key Flexibility
-
-The `resource_id_key` parameter lets you adapt to any metadata structure:
-
-```python
-# Your documents use "doc_id"
-SpiceDBRetriever(
-    resource_id_key="doc_id",
-    ...
-)
-
-# Your documents use "resource_identifier"
-SpiceDBRetriever(
-    resource_id_key="resource_identifier",
-    ...
-)
-
-# Nested metadata (using dot notation)
-SpiceDBRetriever(
-    resource_id_key="metadata.document.id",  # Access nested fields
-    ...
-)
-```
-
-### Missing Metadata Handling
-
-Documents without the required metadata key are automatically denied:
-
-```python
-docs = [
-    Document(page_content="Doc 1", metadata={"article_id": "123"}),  # ✓ Will be checked
-    Document(
-        page_content="Doc 2", metadata={"other_field": "value"}
-    ),  # ✗ Denied (missing article_id)
-]
-
-result = await auth_filter.ainvoke(docs, subject_id="alice")
-# result.authorized_documents contains only Doc 1 (if authorized)
-# result.denied_resource_ids contains ["MISSING_METADATA"]
-```
-
-## Authorization Results
-
-### LangChain Integration
-
-#### Default Behavior (Documents Only)
-
-By default, `SpiceDBAuthFilter` returns only the authorized documents:
-
-```python
 from langchain_spicedb import SpiceDBAuthFilter
 
 auth = SpiceDBAuthFilter(
-    spicedb_endpoint="localhost:50051",
-    spicedb_token="sometoken",
-    subject_id="alice",
-    subject_type="user",
+    spicedb_endpoint=os.environ["SPICEDB_ENDPOINT"],
+    spicedb_token=SecretStr(os.environ["SPICEDB_TOKEN"]),
+    use_tls=True,
     resource_type="article",
     resource_id_key="article_id",
-    permission="view",
-    # return_metrics=False  # Default
 )
-
-# Returns: List[Document]
-authorized_docs = await auth.ainvoke(docs)
 ```
 
-#### With Metrics
+## Mapping to your schema
 
-Set `return_metrics=True` to get detailed authorization information:
+| Parameter | Default | What it does |
+|---|---|---|
+| `resource_type` | `"document"` | The definition your documents live under, e.g. `article` |
+| `subject_type` | `"user"` | The definition your users live under |
+| `permission` | `"view"` | The permission to check. The tools let the model choose it per call |
+| `resource_id_key` | `"resource_id"` | The document metadata key that holds the resource ID |
 
-```python
-auth = SpiceDBAuthFilter(
-    spicedb_endpoint="localhost:50051",
-    spicedb_token="sometoken",
-    subject_id="alice",
-    subject_type="user",
-    resource_type="article",
-    resource_id_key="article_id",
-    permission="view",
-    return_metrics=True,  # Enable metrics
-)
+For this schema:
 
-# Returns: AuthorizationResult
-result = await auth.ainvoke(docs)
-
-# Access detailed information
-print(f"Authorized: {result.total_authorized}/{result.total_retrieved}")
-print(f"Authorization rate: {result.authorization_rate:.1%}")
-print(f"Latency: {result.check_latency_ms:.2f}ms")
-print(f"Denied IDs: {result.denied_resource_ids}")
-
-# Use authorized documents
-for doc in result.authorized_documents:
-    print(doc.page_content)
 ```
+definition employee {}
 
-#### AuthorizationResult Fields
-
-```python
-@dataclass
-class AuthorizationResult:
-    authorized_documents: List[Document]  # Documents user can access
-    total_retrieved: int  # Total documents checked
-    total_authorized: int  # Number authorized
-    authorization_rate: float  # Percentage (0.0 to 1.0)
-    denied_resource_ids: List[str]  # IDs that were denied
-    check_latency_ms: float  # Time taken for checks
-```
-
-### LangGraph Integration
-
-Metrics are automatically available in the state under `auth_results`:
-
-```python
-from langgraph.graph import StateGraph, END
-from langchain_spicedb import create_check_permissions_node, RAGAuthState
-
-graph = StateGraph(RAGAuthState)
-graph.add_node("retrieve", retrieve_node)
-graph.add_node(
-    "authorize",
-    create_check_permissions_node(
-        spicedb_endpoint="localhost:50051",
-        spicedb_token="sometoken",
-        resource_type="article",
-        resource_id_key="article_id",
-    ),
-)
-graph.add_node("generate", generate_node)
-
-# ... add edges ...
-
-app = graph.compile()
-result = await app.ainvoke({"question": "What is SpiceDB?", "subject_id": "alice"})
-
-# Access metrics from state
-auth_metrics = result["auth_results"]
-print(f"Retrieved: {auth_metrics['total_retrieved']}")
-print(f"Authorized: {auth_metrics['total_authorized']}")
-print(f"Rate: {auth_metrics['authorization_rate']:.1%}")
-print(f"Denied: {auth_metrics['denied_resource_ids']}")
-print(f"Latency: {auth_metrics['check_latency_ms']:.2f}ms")
-```
-
-#### LangGraph Metrics Schema
-
-```python
-auth_results = {
-    "total_retrieved": 10,  # Documents retrieved
-    "total_authorized": 7,  # Documents authorized
-    "authorization_rate": 0.7,  # 70% authorized
-    "denied_resource_ids": ["3", "5"],  # Denied doc IDs
-    "check_latency_ms": 45.2,  # Permission check time
+definition wiki_page {
+    relation reader: employee
+    permission read = reader
 }
 ```
 
-### SpiceDB Tools Results
+you'd pass `resource_type="wiki_page"`, `subject_type="employee"` and `permission="read"`. SpiceDB would also accept the relation `reader`, but checking the permission keeps the rules about who counts as a reader in your schema.
 
-Tools return simple string results for LLM consumption:
+The pre-filter components also take `filter_factory`, which turns the allowed IDs into your vector store's filter. Set `resource_id_key` to the key that filter uses: results whose ID isn't in the allowed list are dropped.
+
+## Per-call settings
+
+The user and the ZedToken change with every request, so they aren't constructor settings. Each component takes the first source that has a value, except that a node with different ZedTokens in state and in the run reads fully consistent (see below):
+
+| Component | `subject_id` | `zedtoken` |
+|---|---|---|
+| `SpiceDBAuthFilter`, `SpiceDBPreFilterRetriever`, `SpiceDBPermissionTool`, `SpiceDBBulkPermissionTool` | authenticated user, run `context`, `config["configurable"]`, constructor `subject_id` | run `context`, `config["configurable"]` |
+| `create_check_permissions_node`, `create_lookup_resources_node`, `AuthorizationNode` | authenticated user, run `context`, `config["configurable"]` | state (`zedtoken`, or the key mapped by `AuthorizationNode`'s `state_keys`), run `context`, `config["configurable"]` |
+
+- The authenticated user is `config["configurable"]["langgraph_auth_user"]`, which LangGraph Server's custom auth sets. Its `identity` becomes the `subject_id`, and when it's there the other sources are ignored. A plain dict in that key doesn't count.
+- The run `context` is what you pass as `app.invoke(..., context=...)` or `agent.invoke(..., context=...)`: a dict, or an object with `subject_id` and `zedtoken` attributes.
+- Graph state is never read for the user ([why](../README.md#the-user-comes-from-your-server-never-the-prompt)), and a `subject_id` found only in state raises `ValueError`. A ZedToken in state is fine, because a wrong one can only fail the request or read stale data.
+- A ZedToken can be the token string, a `ZedToken`, or the SpiceDB response that carries it, such as a `WriteRelationshipsResponse`. In LangGraph state, use the string: a checkpointer can't save the objects, so the run fails.
+- A node with a ZedToken in state and a different one in the run's `context` or `configurable` reads `fully_consistent`. Either could be newer: a checkpointer may have kept the state one from an earlier turn, or a node may have written relationships during the run. Tokens can't be compared, and preferring either source would sometimes read from before a revoke. These reads skip SpiceDB's cache, so pass the token in one place when you can.
+
+If there's no user, the component raises `ValueError` before contacting SpiceDB.
+
+## What your documents need
+
+Each chunk's resource ID lives in `doc.metadata[resource_id_key]`:
 
 ```python
-from langchain_spicedb import SpiceDBPermissionTool, SpiceDBBulkPermissionTool
-
-# Single permission check
-permission_tool = SpiceDBPermissionTool(...)
-result = permission_tool.invoke(
-    {"subject_id": "alice", "resource_id": "doc123", "permission": "view"}
+Document(
+    page_content="Q3 roadmap: ship the agent SDK.",
+    metadata={"article_id": "roadmap", "title": "Q3 roadmap"},
 )
-# Returns: "true" or "false"
-
-# Bulk permission check
-bulk_tool = SpiceDBBulkPermissionTool(...)
-result = bulk_tool.invoke(
-    {"subject_id": "alice", "resource_ids": "doc1,doc2,doc3", "permission": "view"}
-)
-# Returns: "alice can access: doc1, doc2" or "alice cannot access any of the requested resources"
 ```
 
-## Error Handling
+- The key is read as is. Nested keys like `"source.id"` aren't supported.
+- Chunks of one document should share its ID. Each ID is checked once, and every chunk of an authorized document is kept, in retrieval order.
+- A chunk without the key is dropped. It counts toward `total_retrieved` but isn't listed in `denied_resource_ids`.
+- IDs must follow SpiceDB's rules: letters, digits and `/ _ | - = +`. An ID with a space, like `"article 123"`, makes SpiceDB reject the request.
 
-### Connection Errors
+## What you get back
 
-```python
-try:
-    result = await auth_filter.ainvoke(docs, subject_id="alice")
-except Exception as e:
-    if "failed to connect" in str(e).lower():
-        print("SpiceDB is unreachable")
-        # Handle connection failure
+`SpiceDBAuthFilter` returns the authorized documents, or with `return_metrics=True`, an `AuthorizationResult`:
+
+| Field | Meaning |
+|---|---|
+| `authorized_documents` | The chunks the user may see, in retrieval order |
+| `total_retrieved` | How many chunks came in |
+| `total_authorized` | How many chunks went out |
+| `authorization_rate` | `total_authorized / total_retrieved` (0.0 when nothing came in) |
+| `denied_resource_ids` | Each denied resource ID, once |
+| `check_latency_ms` | Time spent on the check |
+| `checked_at` | The ZedToken of the revision SpiceDB checked at, or `None` if nothing was checked |
+
+The post-filter nodes write `authorized_documents` to state and the other fields to `auth_results`. `create_lookup_resources_node` writes `authorized_documents` and `auth_results={"looked_up_at": ...}`, the revision `LookupResources` used (`None` if it found nothing). LangGraph drops keys your state doesn't declare, so declare `auth_results` if you want it.
+
+Calling `SpiceDBAuthorizer` directly, `check()` and `lookup()` (and their `_sync` versions) return `CheckResult(allowed, checked_at)` and `LookupResult(resource_ids, looked_up_at)`. `check_permission()` and `lookup_resources()` return just the answer.
+
+The tools return text for the model to read: `"true"` or `"false"` from `SpiceDBPermissionTool`, and `"The user can access: 123, 456"` or `"The user cannot access any of the requested resources"` from `SpiceDBBulkPermissionTool`.
+
+## Errors
+
+Nothing is swallowed. When SpiceDB can't answer, you get an exception, not an empty result:
+
+| You see | It usually means |
+|---|---|
+| gRPC `UNAVAILABLE` | SpiceDB isn't reachable at that endpoint, even after `max_attempts` tries, or `use_tls` doesn't match the server |
+| gRPC `DEADLINE_EXCEEDED` | SpiceDB didn't answer within `timeout` |
+| gRPC `PERMISSION_DENIED` | The token doesn't match SpiceDB's preshared key |
+| gRPC `FAILED_PRECONDITION` | The resource type or permission isn't in the schema (single checks and lookups) |
+| gRPC `INVALID_ARGUMENT` | A resource or subject ID breaks SpiceDB's ID rules |
+| `PermissionCheckError` | A bulk check couldn't evaluate one resource. The message names it, and `.code` holds the gRPC status |
+| `ZedTokenError` | SpiceDB can't read at your ZedToken: it's malformed (`INVALID_ARGUMENT`) or from a revision this SpiceDB doesn't have (`OUT_OF_RANGE`). A `PermissionCheckError` subclass |
+| `MissingZedTokenError` | `consistency="at_least_as_fresh"` and the call had no ZedToken. Raised before anything is sent. A `ValueError` subclass |
+| `ValueError` | No `subject_id`; a `subject_id` or `auth_config` a node found only in graph state; or an unknown `consistency` |
+| `TypeError` | `zedtoken=` passed to a constructor, or a ZedToken that isn't a string, a `ZedToken` or a response carrying one |
+
+gRPC errors are `grpc.RpcError` from sync calls and `grpc.aio.AioRpcError` from async ones; both have `.code()` and `.details()`.
+
+The agent tools handle the errors a model can cause. When SpiceDB answers `FAILED_PRECONDITION` or `INVALID_ARGUMENT` to what the model asked for (an unknown permission, a malformed ID), the model gets an error result that names only its own arguments:
+
+```
+Error: SpiceDB rejected this check (FAILED_PRECONDITION). The permission 'delete' or resource ID 'roadmap' may not exist. Use a permission and ID that exist, or tell the user you can't check this.
 ```
 
-### Authentication Errors
+Pass `handle_tool_error=False` to raise a `ToolException` instead. Every other error, `ZedTokenError` included, stops the run. A wrong `resource_type` in your own setup also looks like `FAILED_PRECONDITION`, so if every tool call comes back as an error, check your schema mapping.
 
-```python
-# Invalid token will raise an error
-try:
-    authorizer = SpiceDBAuthorizer(
-        spicedb_endpoint="localhost:50051",
-        spicedb_token="invalid-token",
-        ...
-    )
-    result = await authorizer.filter_documents(docs, "alice")
-except Exception as e:
-    if "unauthenticated" in str(e).lower():
-        print("Invalid SpiceDB token")
-        # Handle auth failure
+## When something looks wrong
+
+**Everyone gets nothing.** Check that `resource_id_key` matches your metadata, and that those IDs are the ones you wrote relationships for. With pre-filtering, also check that `filter_factory` uses the keyword your vector store expects; if the store ignores the filter, its results are mostly other people's documents, and those get dropped. Then ask SpiceDB directly:
+
+```bash
+zed permission check article:roadmap view user:bob \
+  --endpoint localhost:50051 --token somerandomkeyhere --insecure
 ```
 
-### Schema Errors
+If that says `true` and the library says no, see the next item.
 
-```python
-# Non-existent resource type will fail
-try:
-    authorizer = SpiceDBAuthorizer(
-        resource_type="nonexistent",  # Not in schema
-        ...
-    )
-    result = await authorizer.filter_documents(docs, "alice")
-except Exception as e:
-    print(f"Schema error: {e}")
-    # Handle schema mismatch
-```
+**A permission you just granted doesn't show up, or one you just revoked still does.** SpiceDB answered from a snapshot a few seconds old. Pass the ZedToken from your write ([how](../README.md#fresh-permissions-need-a-zedtoken)), and consider `consistency="at_least_as_fresh"` so a forgotten token raises instead. `zed permission check --consistency-full` shows what the latest data says.
 
-### Logging
+SpiceDB doesn't reject every stale or foreign token. One older than its garbage-collection window (24 hours by default) just reads newer data. So does one from another datastore, unless the server runs with `--mismatch-zed-token-behavior=error`, which turns it into a `ZedTokenError`. Don't set that flag to `min-latency`: the server then ignores such tokens, and `"at_least_as_fresh"` guarantees nothing.
 
-Enable debug logging to troubleshoot issues:
+**On LangGraph Server, everyone is checked as the same user, or as nobody.** With a custom auth handler, its `identity` is the SpiceDB subject ID, so return the ID your relationships use. Without one, there's no authenticated user, and each request's `context` or `configurable` is used.
 
-```python
-import logging
+**Can't connect.** Run `docker ps` to check SpiceDB is running, then check the endpoint and port. A TLS client can't talk to a plaintext server or the reverse, so make sure `use_tls` matches how the server was started.
 
-logging.basicConfig(level=logging.DEBUG)
-logger = logging.getLogger("langchain_spicedb")
-logger.setLevel(logging.DEBUG)
+**`address already in use` when starting SpiceDB.** Something else has port 50051. Map another one, `docker run --rm -p 50052:50051 authzed/spicedb serve --grpc-preshared-key "somerandomkeyhere"`, and use `localhost:50052`.
 
-# Now you'll see detailed logs
-result = await auth_filter.ainvoke(docs, subject_id="alice")
-```
-
-## Troubleshooting
-
-### Common Issues and Solutions
-
-#### SpiceDB Connection Errors
-
-**Symptoms:** `failed to connect to SpiceDB` or connection timeout errors
-
-**Diagnostic Steps:**
-
-1. Verify SpiceDB is running:
-   ```bash
-   docker ps | grep spicedb
-   ```
-
-2. Check environment variables are set:
-   ```bash
-   echo $SPICEDB_ENDPOINT
-   echo $SPICEDB_TOKEN
-   ```
-
-3. Test connectivity with zed CLI:
-   ```bash
-   zed permission check article:123 view user:tim
-   ```
-
-**Solutions:**
-- Ensure Docker container is running
-- Verify endpoint matches SpiceDB port (default: 50051)
-- Check firewall rules aren't blocking gRPC traffic
-- For TLS connections, verify certificates are valid
-
----
-
-#### No Documents Returned
-
-**Symptoms:** `Documents after authorization: 0` or empty results
-
-**Root Causes:**
-1. No relationships exist for the user
-2. Subject ID mismatch between config and relationships
-3. Incorrect permission name in query
-
-**Diagnostic Steps:**
-
-1. Verify relationships exist:
-   ```bash
-   zed relationship read article:123
-   ```
-
-2. Check subject ID matches:
-   ```bash
-   echo $SUBJECT_ID
-   # Should match the user in relationships
-   ```
-
-3. Test permission directly:
-   ```bash
-   zed permission check article:123 view user:tim
-   ```
-
-**Solutions:**
-- Create relationships: `zed relationship create article:123 viewer user:tim`
-- Verify `subject_id` parameter matches your user ID exactly
-- Check permission name matches schema (e.g., "view" not "read")
-
----
-
-#### Schema/Relation Errors
-
-**Symptoms:** `relation not found`, `permission not found`, or `object definition not found`
-
-**Diagnostic Steps:**
-
-1. Verify schema is applied:
-   ```bash
-   zed schema read
-   ```
-
-2. Check resource type exists in schema
-3. Verify permission is defined for the resource type
-4. Ensure relation names are correct
-
-**Solutions:**
-- Apply schema: `zed schema write schema.zed`
-- Match `resource_type` to schema definitions exactly (case-sensitive)
-- Use relation names (e.g., "viewer"), not permission names (e.g., "view")
-- Check for typos in type/permission names
-
----
-
-#### Invalid Resource ID Error
-
-**Symptoms:** `invalid ObjectReference.ObjectId: value does not match regex pattern`
-
-**Cause:** SpiceDB has strict requirements for resource IDs
-
-**Valid ID Patterns:**
-- Alphanumeric characters: `a-z`, `A-Z`, `0-9`
-- Hyphens: `-`
-- Underscores: `_`
-- Forward slashes: `/` (for hierarchical IDs)
-
-**Examples:**
-- ✓ Valid: `"123"`, `"article-456"`, `"doc_id_789"`, `"tenant/doc/123"`
-- ✗ Invalid: `"article 123"` (space), `"doc@456"` (special char), `"id#789"` (hash)
-
-**Solutions:**
-
-1. Sanitize resource IDs before creating relationships:
-   ```python
-   import re
-
-
-   def sanitize_resource_id(raw_id: str) -> str:
-       # Replace spaces and invalid chars with underscores
-       return re.sub(r"[^a-zA-Z0-9_/-]", "_", raw_id)
-   ```
-
-2. Update metadata to use valid IDs
-3. Recreate relationships with corrected IDs
-
----
-
-#### AsyncIO Runtime Error
-
-**Symptoms:** `asyncio.run() cannot be called from a running event loop`
-
-**Cause:** Mixing synchronous and asynchronous code incorrectly
-
-**Wrong (causes error):**
-```python
-async def my_function():
-    # Using sync invoke() in async context
-    result = tool.invoke({...})  # ✗ Error!
-```
-
-**Correct:**
-```python
-async def my_function():
-    # Use async ainvoke() in async context
-    result = await tool.ainvoke({...})  # ✓ Works!
-```
-
-**Solutions:**
-- In async functions, always use `await` with `ainvoke()`
-- In sync code, use `invoke()` without `await`
-- Don't call `asyncio.run()` inside an already-running event loop
-
----
-
-#### Port Already in Use
-
-**Symptoms:** `bind: address already in use` when starting SpiceDB
-
-**Cause:** Another SpiceDB container or process is using port 50051
-
-**Solutions:**
-
-1. **Option A: Stop existing container**
-   ```bash
-   # Find and stop SpiceDB container
-   docker stop $(docker ps -q --filter ancestor=authzed/spicedb)
-
-   # Or stop all SpiceDB containers
-   docker ps -a | grep spicedb
-   docker stop <container-id>
-   ```
-
-2. **Option B: Use a different port**
-   ```bash
-   # Start on port 50052
-   docker run --rm -p 50052:50051 \
-     authzed/spicedb serve \
-     --grpc-preshared-key "somerandomkeyhere" \
-     --grpc-no-tls
-
-   # Update endpoint
-   export SPICEDB_ENDPOINT=localhost:50052
-   ```
-
-3. **Option C: Kill process using the port**
-   ```bash
-   # Find process on port 50051
-   lsof -i :50051
-
-   # Kill the process
-   kill -9 <PID>
-   ```
-
----
-
-#### Missing Metadata Errors
-
-**Symptoms:** Documents silently denied or "MISSING_METADATA" in denied list
-
-**Cause:** Documents lack the required metadata key specified by `resource_id_key`
-
-**Diagnostic:**
-```python
-# Check if documents have required metadata
-for doc in docs:
-    if "article_id" not in doc.metadata:
-        print(f"Missing metadata: {doc.page_content[:50]}")
-```
-
-**Solutions:**
-
-1. Add metadata when creating documents:
-   ```python
-   doc = Document(
-       page_content="...",
-       metadata={"article_id": "123"},  # Required!
-   )
-   ```
-
-2. Update `resource_id_key` to match your metadata structure
-3. Use a data pipeline to ensure all documents have IDs
-
----
-
-### Quick Troubleshooting Checklist
-
-Use this checklist for systematic debugging:
-
-- [ ] SpiceDB is running (`docker ps | grep spicedb`)
-- [ ] Environment variables are set (`echo $SPICEDB_ENDPOINT`)
-- [ ] Schema is applied (`zed schema read`)
-- [ ] Relationships exist (`zed relationship read <resource>`)
-- [ ] Permission check succeeds (`zed permission check <resource> <permission> <subject>`)
-- [ ] Resource IDs are valid (alphanumeric, hyphens, underscores only)
-- [ ] Documents have required metadata key
-- [ ] Using correct async/sync methods
-
-## Configuration Best Practices
-
-1. **Use Environment Variables**: Keep credentials out of code
-2. **Enable TLS in Production**: Use `use_tls=True` for production SpiceDB
-3. **Fail Closed**: Keep `fail_open=False` in production
-4. **Monitor Metrics**: Track authorization rates and latency
-5. **Validate Metadata**: Ensure all documents have required metadata
-6. **Test Configuration**: Verify schema matches before deploying
-
-## Example: Complete Production Configuration
-
-```python
-import os
-from langchain_spicedb import SpiceDBRetriever
-from langchain_community.vectorstores import Pinecone
-
-# Load from environment
-SPICEDB_ENDPOINT = os.getenv("SPICEDB_ENDPOINT")
-SPICEDB_TOKEN = os.getenv("SPICEDB_TOKEN")
-USER_ID = os.getenv("USER_ID")
-
-# Create retriever with production config
-retriever = SpiceDBRetriever(
-    base_retriever=Pinecone.from_existing_index("my-index").as_retriever(),
-    spicedb_endpoint=SPICEDB_ENDPOINT,
-    spicedb_token=SPICEDB_TOKEN,
-    subject_id=USER_ID,
-    subject_type="user",
-    resource_type="document",
-    resource_id_key="doc_id",
-    permission="view",
-    use_tls=True,  # Production TLS
-    fail_open=False,  # Fail closed (secure)
-)
-
-# Use in production
-try:
-    docs = await retriever.ainvoke("user query")
-    # Process authorized documents
-except Exception as e:
-    logger.error(f"Authorization failed: {e}")
-    # Handle error gracefully
-```
-
-## Next Steps
-
-- See [LangGraph Guide](langgraph-guide.md) for advanced integration patterns
-- See [Performance Guide](performance.md) for optimization tips
-- See [Examples](../examples/README.md) for complete working examples
+**Schema errors.** `zed schema read --endpoint localhost:50051 --token somerandomkeyhere --insecure` shows the schema SpiceDB actually has. Names are case-sensitive.

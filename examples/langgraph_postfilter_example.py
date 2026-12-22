@@ -10,37 +10,16 @@ Schema and test data are written automatically at startup.
 import asyncio
 import os
 
-from authzed.api.v1 import (
-    Client,
-    ObjectReference,
-    Relationship,
-    RelationshipUpdate,
-    SubjectReference,
-    WriteRelationshipsRequest,
-    WriteSchemaRequest,
-)
 from dotenv import load_dotenv
-from grpcutil import bearer_token_credentials, insecure_bearer_token_credentials
 from langchain_core.documents import Document
 from langchain_core.prompts import ChatPromptTemplate
 from langgraph.graph import END, StateGraph
 
 from langchain_spicedb import RAGAuthState, create_check_permissions_node
 
+from common import chat_model, setup_spicedb
+
 load_dotenv()
-
-SCHEMA = """
-definition user {}
-
-definition article {
-    relation viewer: user
-    relation editor: user
-    relation deleter: user
-    permission view = viewer + editor + deleter
-    permission edit = editor + deleter
-    permission delete = deleter
-}
-"""
 
 RELATIONSHIPS = [
     ("article", "123", "viewer", "user", "alice"),
@@ -48,44 +27,19 @@ RELATIONSHIPS = [
 ]
 
 
-async def setup_spicedb(endpoint: str, token: str, use_tls: bool = False):
-    """Write schema and seed relationships so the example is self-contained."""
-    creds = bearer_token_credentials(token) if use_tls else insecure_bearer_token_credentials(token)
-    client = Client(endpoint, creds)
-    await client.WriteSchema(WriteSchemaRequest(schema=SCHEMA))
-
-    updates = []
-    for res_type, res_id, relation, sub_type, sub_id in RELATIONSHIPS:
-        updates.append(
-            RelationshipUpdate(
-                operation=RelationshipUpdate.OPERATION_TOUCH,
-                relationship=Relationship(
-                    resource=ObjectReference(object_type=res_type, object_id=res_id),
-                    relation=relation,
-                    subject=SubjectReference(
-                        object=ObjectReference(object_type=sub_type, object_id=sub_id)
-                    ),
-                ),
-            )
-        )
-    await client.WriteRelationships(WriteRelationshipsRequest(updates=updates))
-    print("✓ SpiceDB schema and relationships written")
-    print()
-
-
 # Mock retriever for demonstration
 sample_docs = [
     Document(
         page_content="Python is a high-level programming language.",
-        metadata={"article_id": "123", "topic": "python"},
+        metadata={"resource_id": "123", "topic": "python"},
     ),
     Document(
         page_content="JavaScript is used for web development.",
-        metadata={"article_id": "456", "topic": "javascript"},
+        metadata={"resource_id": "456", "topic": "javascript"},
     ),
     Document(
         page_content="SpiceDB is an authorization database.",
-        metadata={"article_id": "101", "topic": "authorization"},
+        metadata={"resource_id": "101", "topic": "authorization"},
     ),
 ]
 
@@ -103,23 +57,20 @@ async def generate_node(state: RAGAuthState) -> dict:
 
     context = "\n\n".join(doc.page_content for doc in docs)
 
-    openai_key = os.getenv("OPENAI_API_KEY")
-    if openai_key:
-        from langchain_openai import ChatOpenAI
-
+    llm = chat_model()
+    if llm:
         prompt = ChatPromptTemplate.from_messages(
             [
                 ("system", "Answer the question using only the provided context. Be concise."),
                 ("human", "Question: {question}\n\nContext:\n{context}"),
             ]
         )
-        llm = ChatOpenAI(model="gpt-4o-mini", temperature=0)
         messages = prompt.format_messages(question=state["question"], context=context)
         response = await llm.ainvoke(messages)
         answer = response.content
     else:
         answer = (
-            f"[No OpenAI key — showing authorized context directly]\n\n"
+            f"[LLM_MODEL not set: showing the authorized context instead]\n\n"
             f"Question: {state['question']}\n\n"
             f"Authorized documents ({len(docs)}):\n{context}"
         )
@@ -139,7 +90,7 @@ async def main():
     use_tls = os.getenv("SPICEDB_TLS", "false").lower() == "true"
     subject_id = os.getenv("SUBJECT_ID", "alice")
 
-    await setup_spicedb(spicedb_endpoint, spicedb_token, use_tls)
+    zedtoken = await setup_spicedb(spicedb_endpoint, spicedb_token, RELATIONSHIPS, use_tls)
 
     # =========================================================================
     # BUILD THE GRAPH
@@ -155,7 +106,6 @@ async def main():
             spicedb_endpoint=spicedb_endpoint,
             spicedb_token=spicedb_token,
             resource_type="article",
-            resource_id_key="article_id",
         ),
     )
     graph.add_node("generate", generate_node)
@@ -227,8 +177,11 @@ async def main():
     result = await app.ainvoke(
         {
             "question": "What is Python?",
-            "subject_id": subject_id,
-        }
+            # The ZedToken makes the checks see the relationships written above
+            "zedtoken": zedtoken,
+        },
+        # The user goes in the run's context, which graph nodes can't change
+        context={"subject_id": subject_id},
     )
 
     print()
@@ -269,6 +222,7 @@ if __name__ == "__main__":
     print("Prerequisites:")
     print("1. SpiceDB running on localhost:50051 (or set SPICEDB_ENDPOINT)")
     print("2. Set SPICEDB_TOKEN environment variable")
+    print("3. Optional: LLM_MODEL (e.g. anthropic:claude-sonnet-5-5) plus that provider's key")
     print()
     print("Schema and test data are written automatically at startup.")
     print()

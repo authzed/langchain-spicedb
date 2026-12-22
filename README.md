@@ -140,7 +140,7 @@ alice -> ['salaries', 'roadmap']
 bob -> ['roadmap']
 ```
 
-Same chain, same question, different answers. The user arrives in `config` at call time, so one chain serves everyone. The `zedtoken` makes the checks see the relationships you wrote a moment ago ([why](#fresh-permissions-need-a-zedtoken)).
+Same chain, same question, different answers. The user arrives in `config` at call time, so one chain serves everyone. The `zedtoken` makes the checks see the relationships you wrote a moment ago ([why](https://github.com/authzed/langchain-spicedb#fresh-permissions-need-a-zedtoken)).
 
 To get an answer instead of a list of documents, add a prompt and a model after the filter:
 
@@ -238,7 +238,7 @@ result = await app.ainvoke(
 )
 ```
 
-The nodes are async, so run the graph with `ainvoke` or `astream`. The [LangGraph guide](docs/langgraph-guide.md) covers the pre-filter node, custom state and what to do when nothing is authorized.
+The nodes are async, so run the graph with `ainvoke` or `astream`. The [LangGraph guide](https://github.com/authzed/langchain-spicedb/blob/main/docs/langgraph-guide.md) covers the pre-filter node, custom state and what to do when nothing is authorized.
 
 ### Agents
 
@@ -289,7 +289,7 @@ The changes you're most likely to hit:
 - `with_config` returns a standard `RunnableBinding`. `with_config(subject_id=...)` and `with_config("alice")` still work but are deprecated, and other keywords, such as the retriever's `k`, are ignored.
 - Python 3.11+, `langchain-core` 1.0+ and `pydantic` 2.9+ are required.
 
-The [changelog](CHANGELOG.md) has the full migration table.
+The [changelog](https://github.com/authzed/langchain-spicedb/blob/main/CHANGELOG.md) has the full migration table.
 
 ## Fail closed
 
@@ -340,16 +340,16 @@ Results report the revision they were read at: `checked_at` from post-filtering 
 
 ## More docs
 
-- [Configuration](docs/configuration.md): every setting, what your documents need, results, errors and troubleshooting
-- [LangGraph guide](docs/langgraph-guide.md): both nodes, custom state, routing
-- [Examples](examples/README.md): a runnable script for every component
-- [Tests](tests/README.md): running the unit and integration suites
-- [Changelog](CHANGELOG.md)
+- [Configuration](https://github.com/authzed/langchain-spicedb/blob/main/docs/configuration.md): every setting, what your documents need, results, errors and troubleshooting
+- [LangGraph guide](https://github.com/authzed/langchain-spicedb/blob/main/docs/langgraph-guide.md): both nodes, custom state, routing
+- [Examples](https://github.com/authzed/langchain-spicedb/blob/main/examples/README.md): a runnable script for every component
+- [Tests](https://github.com/authzed/langchain-spicedb/blob/main/tests/README.md): running the unit and integration suites
+- [Changelog](https://github.com/authzed/langchain-spicedb/blob/main/CHANGELOG.md)
 - [SpiceDB docs](https://authzed.com/docs): schemas, relationships and everything else on the SpiceDB side
 
 ## Contributing
 
-Bug reports and pull requests are welcome on [GitHub](https://github.com/authzed/langchain-spicedb/issues). If you change behavior, add a test; the [testing guide](tests/README.md) explains both suites.
+Bug reports and pull requests are welcome on [GitHub](https://github.com/authzed/langchain-spicedb/issues). If you change behavior, add a test; the [testing guide](https://github.com/authzed/langchain-spicedb/blob/main/tests/README.md) explains both suites.
 
 ## License
 
